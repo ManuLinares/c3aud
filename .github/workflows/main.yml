@@ -16,6 +16,8 @@ on:
 
 permissions:
   contents: write
+  pages: write
+  id-token: write
 
 env:
   MACOSX_DEPLOYMENT_TARGET: "11.0"
@@ -30,6 +32,10 @@ jobs:
       - uses: ManuLinares/setup-c3@main
         with:
           version: nightly
+
+      - uses: mymindstorm/setup-emsdk@v16
+        with:
+          version: latest
 
       - name: Install system dependencies
         run: |
@@ -78,6 +84,7 @@ jobs:
           ./scripts/build_ffmpeg.sh windows
           ./scripts/build_ffmpeg.sh macos-aarch64
           ./scripts/build_ffmpeg.sh macos-x64
+          ./scripts/build_ffmpeg.sh web
 
       - name: Build binaries
         run: |
@@ -85,6 +92,7 @@ jobs:
           c3c build windows -O5 -g0 -t3
           c3c build macos-aarch64 -O5 -g0 -t3
           c3c build macos-x64 -O5 -g0 -t3
+          c3c build web -O3 -g0
 
       - name: Package release archives
         run: |
@@ -93,6 +101,8 @@ jobs:
           tar -czf build/c3aud-macos-aarch64.tar.gz -C build c3aud_macaarch64
           tar -czf build/c3aud-macos-x64.tar.gz -C build c3aud_macx64
           zip -j build/c3aud-windows-x64.zip build/c3aud_windows.exe
+          mkdir -p build/web
+          cp build/index.html build/index.js build/index.wasm build/web/
 
       - name: Upload artifacts
         uses: actions/upload-artifact@v7
@@ -128,3 +138,29 @@ jobs:
             build/*.tar.gz
             build/*.zip
           generate_release_notes: true
+
+      - name: Setup Pages
+        if: github.ref == 'refs/heads/main'
+        uses: actions/configure-pages@v6
+
+      - name: Upload Pages Artifact
+        if: github.ref == 'refs/heads/main'
+        uses: actions/upload-pages-artifact@v5
+        with:
+          path: build/web/
+
+  deploy-pages:
+    name: Deploy to GitHub Pages
+    needs: build-and-release
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    permissions:
+      pages: write
+      id-token: write
+    steps:
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v5

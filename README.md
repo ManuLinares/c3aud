@@ -17,7 +17,7 @@ Options:
 
 ```sh
 # 1. Build FFmpeg dependency
-./scripts/build_ffmpeg.sh <linux|windows|macos-aarch64|macos-x64>
+./scripts/build_ffmpeg.sh <linux|windows|macos-aarch64|macos-x64|web>
 
 # 2. Compile binary
 c3c build <target> -O5 -g0

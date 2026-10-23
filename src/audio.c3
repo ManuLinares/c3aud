@@ -888,6 +888,63 @@ fn void audio_callback(MaDevice* p_device, void* p_output, void* p_input, uint f
 const uint DISK_STREAM_CHUNK_FRAMES     = 4096;
 const uint DISK_STREAM_MIN_AVAIL_FRAMES = 2048;
 
+<*
+ Applies a pending seek and decodes one chunk into the ring buffer. Requires `stream_lock`.
+
+ @return "False if there was nothing to decode"
+*>
+fn bool AudioEngine.stream_chunk(&self)
+{
+	if (self.requested_seek >= 0 && self.decoder != null)
+	{
+		ulong target = (ulong)self.requested_seek;
+		self.requested_seek = -1;
+		self.decoder.seek(target);
+		self.reset_rb();
+		self.track_cursor = target;
+		self.decoder_eof = false;
+		self.track_eof = false;
+	}
+
+	if (!self.is_track_loaded || self.decoder == null || !self.rb_initialized || self.decoder_eof) return false;
+
+	uint avail = ma::ring_buffer_capacity(&self.rb.rb) - ma::ring_buffer_length(&self.rb.rb);
+	if (avail < DISK_STREAM_MIN_AVAIL_FRAMES) return false;
+
+	uint to_write = math::min(avail, DISK_STREAM_CHUNK_FRAMES);
+	void* p_buf = null;
+	uint mapped = ma::audio_ring_buffer_map_produce(&self.rb, to_write, &p_buf);
+	if (mapped == 0) return false;
+
+	ulong frames_read = self.decoder.read(p_buf, (ulong)mapped);
+
+	if (frames_read > 0)
+	{
+		ma::audio_ring_buffer_unmap_produce(&self.rb, (uint)frames_read);
+	}
+
+	if (frames_read < (ulong)mapped)
+	{
+		self.decoder_eof = true;
+		return false;
+	}
+	return true;
+}
+
+fn void handle_track_end()
+{
+	state.audio.track_eof = false;
+	if (state.repeat_mode)
+	{
+		state.audio.seek_absolute(0);
+		state.audio.is_playing = true;
+	}
+	else
+	{
+		play_next_track();
+	}
+}
+
 fn int disk_stream_worker(void* arg) => @pool_init(mem, 64 * 1024)
 {
 	AudioEngine* audio = (AudioEngine*)arg;
@@ -897,72 +954,13 @@ fn int disk_stream_worker(void* arg) => @pool_init(mem, 64 * 1024)
 	{
 		if (audio.track_eof)
 		{
-			audio.track_eof = false;
 			audio.stream_lock.unlock();
-			if (state.repeat_mode)
-			{
-				state.audio.seek_absolute(0);
-				state.audio.is_playing = true;
-			}
-			else
-			{
-				play_next_track();
-			}
+			handle_track_end();
 			audio.stream_lock.lock();
 			continue;
 		}
 
-		if (audio.requested_seek >= 0 && audio.decoder != null)
-		{
-			ulong target = (ulong)audio.requested_seek;
-			audio.requested_seek = -1;
-			audio.decoder.seek(target);
-			audio.reset_rb();
-			audio.track_cursor = target;
-			audio.decoder_eof = false;
-			audio.track_eof = false;
-		}
-
-		if (!audio.is_track_loaded || audio.decoder == null || !audio.rb_initialized)
-		{
-			audio.buffer_needed.wait(&audio.stream_lock);
-			continue;
-		}
-
-		if (audio.decoder_eof)
-		{
-			audio.buffer_needed.wait(&audio.stream_lock);
-			continue;
-		}
-
-		uint avail = ma::ring_buffer_capacity(&audio.rb.rb) - ma::ring_buffer_length(&audio.rb.rb);
-		if (avail < DISK_STREAM_MIN_AVAIL_FRAMES)
-		{
-			audio.buffer_needed.wait(&audio.stream_lock);
-			continue;
-		}
-
-		uint to_write = math::min(avail, DISK_STREAM_CHUNK_FRAMES);
-		void* p_buf = null;
-		uint mapped = ma::audio_ring_buffer_map_produce(&audio.rb, to_write, &p_buf);
-		if (mapped == 0)
-		{
-			audio.buffer_needed.wait(&audio.stream_lock);
-			continue;
-		}
-
-		ulong frames_read = audio.decoder.read(p_buf, (ulong)mapped);
-
-		if (frames_read > 0)
-		{
-			ma::audio_ring_buffer_unmap_produce(&audio.rb, (uint)frames_read);
-		}
-
-		if (frames_read < (ulong)mapped)
-		{
-			audio.decoder_eof = true;
-			audio.buffer_needed.wait(&audio.stream_lock);
-		}
+		if (!audio.stream_chunk()) audio.buffer_needed.wait(&audio.stream_lock);
 	}
 	audio.stream_lock.unlock();
 

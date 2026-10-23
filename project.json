@@ -71,6 +71,9 @@
 			"name": "index.html",
 			"type": "executable",
 			"target": "emscripten",
+			"linker-search-paths": [
+				"deps/ffmpeg-web/lib"
+			],
 			"link-args": [
 				"-sALLOW_MEMORY_GROWTH=1",
 				"-sMIN_WEBGL_VERSION=2",
@@ -87,6 +90,10 @@
 		"deps-win": {
 			"type": "prepare",
 			"exec": [ "./scripts/build_ffmpeg.sh windows" ]
+		},
+		"deps-web": {
+			"type": "prepare",
+			"exec": [ "./scripts/build_ffmpeg.sh web" ]
 		}
 	},
 	"cpu": "generic",

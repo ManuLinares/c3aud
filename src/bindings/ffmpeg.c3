@@ -42,7 +42,11 @@ struct AVChannelLayout
 {
 	AVChannelOrder order;
 	int nb_channels;
-	void* u;
+	union u
+	{
+		ulong mask;
+		void* map;
+	}
 	void* opaque;
 }
 

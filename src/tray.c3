@@ -27,7 +27,6 @@ fn void init(char[] rgba_pixels, int w, int h)
 		$case $feat(MACOS) ||| $feat(DARWIN):
 			tray::mac::init(rgba_pixels, w, h);
 		$default:
-			break;
 	$endswitch
 }
 
@@ -41,7 +40,6 @@ fn void update_tooltip(String title, String desc)
 		$case $feat(MACOS) ||| $feat(DARWIN):
 			tray::mac::update_tooltip(title, desc);
 		$default:
-			break;
 	$endswitch
 }
 
@@ -69,7 +67,6 @@ fn void destroy()
 		$case $feat(MACOS) ||| $feat(DARWIN):
 			tray::mac::destroy();
 		$default:
-			break;
 	$endswitch
 }
 

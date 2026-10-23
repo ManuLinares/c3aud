@@ -8,8 +8,8 @@ if [[ "$TARGET" == "macos" ]]; then
     TARGET="macos-aarch64"
 fi
 
-if [[ "$TARGET" != "linux" && "$TARGET" != "windows" && "$TARGET" != "macos-aarch64" && "$TARGET" != "macos-x64" ]]; then
-    echo "Usage: $0 <linux|windows|macos-aarch64|macos-x64>"
+if [[ "$TARGET" != "linux" && "$TARGET" != "windows" && "$TARGET" != "macos-aarch64" && "$TARGET" != "macos-x64" && "$TARGET" != "web" ]]; then
+    echo "Usage: $0 <linux|windows|macos-aarch64|macos-x64|web>"
     exit 1
 fi
 
@@ -118,6 +118,19 @@ elif [[ "$TARGET" =~ ^macos ]]; then
         --sysroot="$MACOS_SDK" \
         --extra-cflags="--target=$CLANG_TARGET" \
         --extra-ldflags="--target=$CLANG_TARGET -fuse-ld=lld"
+elif [ "$TARGET" = "web" ]; then
+    "$FFMPEG_SRC/configure" \
+        "${COMMON_FLAGS[@]}" \
+        --enable-cross-compile \
+        --target-os=none \
+        --arch=wasm32 \
+        --disable-asm \
+        --disable-pthreads \
+        --cc=emcc \
+        --cxx=em++ \
+        --ar=emar \
+        --nm=emnm \
+        --ranlib=emranlib
 fi
 
 # 4. Compile and install

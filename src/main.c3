@@ -369,11 +369,9 @@ fn void step_web() => @pool()
 	{
 		dispatch_event(&ev);
 	}
-	if (state.audio.track_eof)
-	{
-		state.audio.track_eof = false;
-		play_next_track();
-	}
+	if (state.audio.track_eof) handle_track_end();
+	while (state.audio.stream_chunk());
+	probe_next_track_metadata(time::now() + time::MS * 8);
 	UiLayout layout = compute_layout(state.win.get_size());
 	if (state.is_dragging_timeline)  handle_timeline_drag(state.win.get_mouse(), &layout);
 	if (state.is_dragging_volume)    handle_volume_drag(state.win.get_mouse(), &layout);
@@ -414,7 +412,12 @@ fn GfxRect get_active_workarea()
 		}
 		if (try prim = gfx::get_primary_monitor())
 		{
-			return prim.get_workarea();
+			$if $feat(EMSCRIPTEN | WASM):
+				GfxSize size = prim.get_mode().size;
+				return { 0, 0, size.x, size.y };
+			$else
+				return prim.get_workarea();
+			$endif
 		}
 		return { 0, 0, WINDOW_WIDTH, WINDOW_HEIGHT };
 	$endif
@@ -509,6 +512,9 @@ fn void init_app()
 	GfxRect wa = get_active_workarea();
 
 	GfxWindowFlags wflags = { .focus, .open_gl, .allow_dnd, .transparent };
+	$if $feat(EMSCRIPTEN | WASM):
+		wflags.maximize = true;
+	$endif
 	state.win = gfx::create_window(WINDOW_TITLE, wa.x, wa.y, WINDOW_WIDTH, wa.height, wflags)!!;
 	state.win.set_min_size({ WINDOW_MIN_WIDTH, WINDOW_MIN_HEIGHT });
 	state.win.set_repaint_callback(&on_repaint);
