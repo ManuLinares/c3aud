@@ -1,6 +1,7 @@
 {
 	"authors": [ "Manuel Barrio Linares <mbarriolinares@gmail.com>" ],
 	"sources": [ "src/**" ],
+	"test-sources": [ "test/**" ],
 	"c-sources": [ "csource/**" ],
 	"c-include-dirs": [ "csource/include/" ],
 	// "cflags": "-D MINIAUDIO_IMPLEMENTATION",

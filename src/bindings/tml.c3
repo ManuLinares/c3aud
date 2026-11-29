@@ -1,6 +1,6 @@
 module tml;
 
-constdef TMLMessageType : int
+constdef TMLMessageType : char
 {
 	NOTE_OFF         = 128,
 	NOTE_ON          = 144,
@@ -91,7 +91,7 @@ constdef TMLController : int
 struct TmlMessage
 {
 	uint time;
-	char type;
+	TMLMessageType type;
 	char channel;
 	union
 	{

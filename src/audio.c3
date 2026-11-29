@@ -1,13 +1,11 @@
 module c3aud;
-import std, miniaudio::ma;
-import avutil, swresample, avcodec, avformat;
-import tsf, tml;
+import std, miniaudio::ma, avutil, swresample, avcodec, avformat, tsf, tml, tray;
 
-String active_soundfont_path = "";
+String active_soundfont_path;
 
 fn String? resolve_soundfont_path() => @pool()
 {
-	if (state.soundfont_cli_path.len > 0 && file::exists(state.soundfont_cli_path))
+	if (state.soundfont_cli_path && file::exists(state.soundfont_cli_path))
 	{
 		return state.soundfont_cli_path.copy(mem);
 	}
@@ -21,24 +19,14 @@ fn String? resolve_soundfont_path() => @pool()
 		if (file::exists(p)) return p.copy(mem);
 	}
 
-	Path? dir_path = path::tnew("/usr/share/soundfonts");
-	if (try dir_path && path::is_dir(dir_path))
-	{
-		PathList? list = path::ls(tmem, dir_path, no_dirs: true, mask: "*.sf2", recursive: true, relative: false);
-		if (try list && list.len() > 0)
-		{
-			return ((String)list[0]).copy(mem);
-		}
-	}
-	return NOT_FOUND~;
+	PathList list = path::ls(tmem, path::tnew("/usr/share/soundfonts"), no_dirs: true, mask: "*.sf2", recursive: true, relative: false)!;
+	return list.first()!.copy(mem);
 }
 
 fn String? get_soundfont()
 {
-	if (active_soundfont_path.len > 0) return active_soundfont_path;
-	String? found = resolve_soundfont_path();
-	if (catch found) return NOT_FOUND~;
-	active_soundfont_path = found;
+	if (active_soundfont_path) return active_soundfont_path;
+	active_soundfont_path = resolve_soundfont_path()!;
 	log::info("Selected SoundFont: '%s'", active_soundfont_path, category: log::CATEGORY_AUDIO);
 	return active_soundfont_path;
 }
@@ -48,12 +36,20 @@ const uint AUDIO_CHANNELS       = 2;
 const uint AUDIO_FRAME_BYTES    = AUDIO_CHANNELS * float::size;
 const uint RING_BUFFER_FRAMES   = AUDIO_SAMPLE_RATE * 2;
 const double SAMPLES_PER_MS     = AUDIO_SAMPLE_RATE / (double)time::MS;
-const ulong PREV_TRACK_REWIND_THRESHOLD_FRAMES = 3 * AUDIO_SAMPLE_RATE;
+const long PREV_TRACK_REWIND_THRESHOLD_FRAMES = 3 * AUDIO_SAMPLE_RATE;
 
 const uint SCOPE_SIZE  = 1024;
 const int AVSEEK_FLAG_BACKWARD = 1;
 
-struct FfmpegDecoder
+interface AudioDecoder
+{
+	fn long frame_count();
+	fn void seek(long frame_target);
+	fn long read(float* out, long frames_to_read);
+	fn void close();
+}
+
+struct FfmpegDecoder (AudioDecoder)
 {
 	AVFormatContext* fmt_ctx;
 	AVCodecContext* codec_ctx;
@@ -61,7 +57,17 @@ struct FfmpegDecoder
 	AVPacket* pkt;
 	AVFrame* frame;
 	int stream_idx;
-	ulong total_frames;
+	long total_frames;
+	bool eof_reached;
+}
+
+struct MidiDecoder (AudioDecoder)
+{
+	Tsf* synth;
+	TmlMessage* messages;
+	TmlMessage* current_msg;
+	long total_frames;
+	long current_frame;
 	bool eof_reached;
 }
 
@@ -74,13 +80,13 @@ fn void custom_av_log_callback(void* avcl, int level, ZString fmt, CVaList vl)
 
 	char[1024] line;
 	int print_prefix = log_print_prefix;
-	int ret = avutil::av_log_format_line2(avcl, level, fmt, vl, &line[0], (int)line.len, &print_prefix);
+	int ret = avutil::av_log_format_line2(avcl, level, fmt, vl, &line[0], line.len, &print_prefix);
 	log_print_prefix = print_prefix;
 
 	if (ret > 0)
 	{
 		String msg = ((ZString)&line[0]).str_view().trim_right();
-		if (msg.len == 0) return;
+		if (!msg) return;
 
 		if (active_ffmpeg_path != null)
 		{
@@ -97,32 +103,35 @@ fn void custom_av_log_callback(void* avcl, int level, ZString fmt, CVaList vl)
 // Format Helpers
 // ─────────────────────────────────────────────────────────────────────────────
 
-fn bool is_midi_path(String path)
+fn bool has_any_extension(String path, String[] extensions)
 {
-	if (try ext = ((Path)path).extension())
+	String ext = ((Path)path).extension() ?? "";
+	foreach (candidate : extensions)
 	{
-		return ext.compare_to_ignore_case("mid") == 0 || ext.compare_to_ignore_case("midi") == 0;
+		if (ext.compare_to_ignore_case(candidate) == 0) return true;
 	}
 	return false;
 }
+
+fn bool is_midi_path(String path) => has_any_extension(path, { "mid", "midi" });
 
 // ─────────────────────────────────────────────────────────────────────────────
 // MIDI Backend
 // ─────────────────────────────────────────────────────────────────────────────
 
-fn ulong midi_calculate_frames(TmlMessage* msgs)
+fn long midi_calculate_frames(TmlMessage* msgs)
 {
 	uint time_len_ms = 0;
 	tml::get_info(msgs, null, null, null, null, &time_len_ms);
-	return (ulong)(time_len_ms * SAMPLES_PER_MS);
+	return (long)(time_len_ms * SAMPLES_PER_MS);
 }
 
 fn void midi_dispatch(Tsf* synth, TmlMessage* msg, bool play_notes)
 {
-	switch ((TMLMessageType)msg.type)
+	switch (msg.type)
 	{
 		case NOTE_ON:
-			if (play_notes) tsf::channel_note_on(synth, msg.channel, msg.key, (float)msg.velocity / 127.0f);
+			if (play_notes) tsf::channel_note_on(synth, msg.channel, msg.key, msg.velocity / 127.0f);
 		case NOTE_OFF:
 			if (play_notes) tsf::channel_note_off(synth, msg.channel, msg.key);
 		case PROGRAM_CHANGE:
@@ -138,95 +147,85 @@ fn void midi_dispatch(Tsf* synth, TmlMessage* msg, bool play_notes)
 
 fn MidiDecoder*? midi_decoder_open(String path) => @pool()
 {
-	TmlMessage* msgs = tml::load_filename(path.zstr_tcopy());
-	if (msgs == null) return null;
+	TmlMessage* msgs = tml::load_filename(path.zstr_tcopy()) ?: NOT_FOUND~!;
+	defer catch tml::free(msgs);
 
 	String? sf = get_soundfont();
-	if (catch sf)
+	if (catch err = sf)
 	{
-		tml::free(msgs);
 		log::error("No valid .sf2 SoundFont found", category: log::CATEGORY_AUDIO);
-		return null;
+		return err~;
 	}
 
 	Tsf* synth = tsf::load_filename(sf.zstr_tcopy());
 	if (synth == null)
 	{
-		tml::free(msgs);
 		log::error("Failed to load SoundFont '%s'", sf, category: log::CATEGORY_AUDIO);
-		return null;
+		return NOT_FOUND~;
 	}
 
 	tsf::set_output(synth, STEREO_INTERLEAVED, AUDIO_SAMPLE_RATE, 0.0f);
 
-	ulong total_frames = midi_calculate_frames(msgs);
-	uint time_len_ms = (uint)(total_frames / SAMPLES_PER_MS);
 	int total_notes = 0;
-	tml::get_info(msgs, null, null, &total_notes, null, null);
+	uint time_len_ms = 0;
+	tml::get_info(msgs, null, null, &total_notes, null, &time_len_ms);
 	log::info("Loaded MIDI '%s' (len: %d ms, notes: %d)", path, time_len_ms, total_notes, category: log::CATEGORY_AUDIO);
 
-	MidiDecoder* dec = mem::new(MidiDecoder);
-	dec.synth = synth;
-	dec.messages = msgs;
-	dec.current_msg = msgs;
-	dec.total_frames = total_frames;
-	dec.current_frame = 0;
-	dec.eof_reached = false;
-	return dec;
+	return mem::new(MidiDecoder, {
+		.synth = synth,
+		.messages = msgs,
+		.current_msg = msgs,
+		.total_frames = midi_calculate_frames(msgs)
+	});
 }
 
-fn void midi_decoder_close(MidiDecoder* dec)
+fn long MidiDecoder.frame_count(&self) @dynamic => self.total_frames;
+
+fn void MidiDecoder.close(&self) @dynamic
 {
-	if (dec == null) return;
-	if (dec.synth != null) tsf::close(dec.synth);
-	if (dec.messages != null) tml::free(dec.messages);
-	mem::free(dec);
+	tsf::close(self.synth);
+	tml::free(self.messages);
+	mem::free(self);
 }
 
-fn void midi_decoder_seek(MidiDecoder* dec, ulong frame_target)
+<* Dispatches every message up to the current frame. *>
+fn void MidiDecoder.advance_messages(&self, bool play_notes)
 {
-	if (dec == null || dec.synth == null) return;
-	tsf::reset(dec.synth);
-
-	dec.current_frame = frame_target;
-	uint target_ms = (uint)(frame_target / SAMPLES_PER_MS);
-	dec.current_msg = dec.messages;
-
-	while (dec.current_msg != null && dec.current_msg.time <= target_ms)
+	uint cur_ms = (uint)(self.current_frame / SAMPLES_PER_MS);
+	while (self.current_msg != null && self.current_msg.time <= cur_ms)
 	{
-		midi_dispatch(dec.synth, dec.current_msg, false);
-		dec.current_msg = dec.current_msg.next;
+		midi_dispatch(self.synth, self.current_msg, play_notes);
+		self.current_msg = self.current_msg.next;
 	}
-	dec.eof_reached = false;
 }
 
-fn ulong midi_decoder_read(MidiDecoder* dec, void* p_buf, ulong frames_to_read)
+fn void MidiDecoder.seek(&self, long frame_target) @dynamic
 {
-	if (dec == null || dec.synth == null || dec.eof_reached) return 0;
+	tsf::reset(self.synth);
+	self.current_frame = frame_target;
+	self.current_msg = self.messages;
+	self.advance_messages(false);
+	self.eof_reached = false;
+}
 
-	float* out = (float*)p_buf;
-	ulong frames_rendered = 0;
-	const uint BLOCK_SIZE = 64;
+fn long MidiDecoder.read(&self, float* out, long frames_to_read) @dynamic
+{
+	const long BLOCK_SIZE = 64;
+	if (self.eof_reached) return 0;
 
+	long frames_rendered = 0;
 	while (frames_rendered < frames_to_read)
 	{
-		ulong block = math::min(frames_to_read - frames_rendered, (ulong)BLOCK_SIZE);
-		uint cur_ms = (uint)(dec.current_frame / SAMPLES_PER_MS);
-
-		while (dec.current_msg != null && dec.current_msg.time <= cur_ms)
-		{
-			midi_dispatch(dec.synth, dec.current_msg, true);
-			dec.current_msg = dec.current_msg.next;
-		}
-
-		tsf::render_float(dec.synth, out + frames_rendered * 2, (int)block, 0);
+		long block = math::min(frames_to_read - frames_rendered, BLOCK_SIZE);
+		self.advance_messages(true);
+		tsf::render_float(self.synth, out + frames_rendered * AUDIO_CHANNELS, (int)block, 0);
 
 		frames_rendered += block;
-		dec.current_frame += block;
+		self.current_frame += block;
 
-		if (dec.current_msg == null && dec.current_frame >= dec.total_frames && tsf::active_voice_count(dec.synth) == 0)
+		if (self.current_msg == null && self.current_frame >= self.total_frames && tsf::active_voice_count(self.synth) == 0)
 		{
-			dec.eof_reached = true;
+			self.eof_reached = true;
 			break;
 		}
 	}
@@ -239,81 +238,57 @@ fn ulong midi_decoder_read(MidiDecoder* dec, void* p_buf, ulong frames_to_read)
 
 fn AVFormatContext*? ffmpeg_open_context(String path) => @pool()
 {
-	active_ffmpeg_path = path.zstr_tcopy();
+	ZString zpath = path.zstr_tcopy();
+	active_ffmpeg_path = zpath;
 	defer active_ffmpeg_path = null;
 
 	AVFormatContext* fmt = null;
-	int ret = avformat::open_input(&fmt, path.zstr_tcopy(), null, null);
-	if (ret < 0)
-	{
-		String? ext = ((Path)path).extension();
-		if (try ext)
-		{
-			void* ifmt = avformat::av_find_input_format(ext.to_lower_tcopy().zstr_tcopy());
-			if (ifmt != null)
-			{
-				ret = avformat::open_input(&fmt, path.zstr_tcopy(), ifmt, null);
-			}
-		}
-		if (ret < 0) return null;
-	}
+	if (avformat::open_input(&fmt, zpath, null, null) >= 0) return fmt;
+
+	String ext = ((Path)path).extension()!;
+	void* input_format = avformat::av_find_input_format(ext.to_lower_tcopy().zstr_tcopy()) ?: NOT_FOUND~!;
+	if (avformat::open_input(&fmt, zpath, input_format, null) < 0) return NOT_FOUND~;
 	return fmt;
 }
 
-fn ulong ffmpeg_stream_frames(AVFormatContext* fmt, AVStream* stream)
+fn long ffmpeg_stream_frames(AVFormatContext* fmt, AVStream* stream)
 {
 	if (stream != null && stream.duration > 0 && stream.time_base.den > 0)
 	{
 		double sec = (double)stream.duration * stream.time_base.num / stream.time_base.den;
-		return (ulong)(sec * AUDIO_SAMPLE_RATE);
+		return (long)(sec * AUDIO_SAMPLE_RATE);
 	}
-	if (fmt != null && fmt.duration > 0)
+	if (fmt != null && fmt.duration > time::DURATION_ZERO)
 	{
-		double sec = ((Duration)fmt.duration).to_sec();
-		return (ulong)(sec * AUDIO_SAMPLE_RATE);
+		double sec = fmt.duration.to_sec();
+		return (long)(sec * AUDIO_SAMPLE_RATE);
 	}
 	return 0;
 }
 
 fn FfmpegDecoder*? ffmpeg_decoder_open(String path) => @pool()
 {
-	AVFormatContext* fmt = ffmpeg_open_context(path) ?? null;
-	if (fmt == null) return null;
+	AVFormatContext* fmt = ffmpeg_open_context(path)!;
+	defer catch avformat::close_input(&fmt);
 
-	if (avformat::find_stream_info(fmt, null) < 0)
-	{
-		avformat::close_input(&fmt);
-		return null;
-	}
+	if (avformat::find_stream_info(fmt, null) < 0) return NOT_FOUND~;
 
 	AVCodec* codec = null;
 	int stream_idx = avformat::av_find_best_stream(fmt, AVMEDIA_TYPE_AUDIO, -1, -1, &codec, 0);
-	if (stream_idx < 0 || codec == null)
-	{
-		avformat::close_input(&fmt);
-		return null;
-	}
+	if (stream_idx < 0 || codec == null) return NOT_FOUND~;
 
 	AVStream* stream = fmt.streams[stream_idx];
-	AVCodecContext* codec_ctx = avcodec::alloc_context3(codec);
-	if (codec_ctx == null)
-	{
-		avformat::close_input(&fmt);
-		return null;
-	}
+	AVCodecContext* codec_ctx = avcodec::alloc_context3(codec) ?: NOT_FOUND~!;
+	defer catch avcodec::free_context(&codec_ctx);
 
-	if (avcodec::parameters_to_context(codec_ctx, stream.codecpar) < 0 ||
-		avcodec::open2(codec_ctx, codec, null) < 0)
-	{
-		avcodec::free_context(&codec_ctx);
-		avformat::close_input(&fmt);
-		return null;
-	}
+	if (avcodec::parameters_to_context(codec_ctx, stream.codecpar) < 0) return NOT_FOUND~;
+	if (avcodec::open2(codec_ctx, codec, null) < 0) return NOT_FOUND~;
 
 	AVChannelLayout out_layout;
-	avutil::av_channel_layout_default(&out_layout, 2);
+	avutil::av_channel_layout_default(&out_layout, AUDIO_CHANNELS);
 
 	SwrContext* swr = null;
+	defer catch swresample::swr_free(&swr);
 	int ret = swresample::swr_alloc_set_opts2(
 		&swr,
 		&out_layout,
@@ -325,96 +300,88 @@ fn FfmpegDecoder*? ffmpeg_decoder_open(String path) => @pool()
 		0,
 		null
 	);
+	if (ret < 0 || swresample::swr_init(swr) < 0) return NOT_FOUND~;
 
-	if (ret < 0 || swresample::swr_init(swr) < 0)
-	{
-		if (swr != null) swresample::swr_free(&swr);
-		avcodec::free_context(&codec_ctx);
-		avformat::close_input(&fmt);
-		return null;
-	}
-
-	ulong total_frames = ffmpeg_stream_frames(fmt, stream);
+	long total_frames = ffmpeg_stream_frames(fmt, stream);
 	log::info("Opened FFmpeg stream '%s' (rate: %d, ch: %d, frames: %d)", path, codec_ctx.sample_rate, codec_ctx.ch_layout.nb_channels, total_frames, category: log::CATEGORY_AUDIO);
 
-	FfmpegDecoder* dec = mem::new(FfmpegDecoder);
-	dec.fmt_ctx = fmt;
-	dec.codec_ctx = codec_ctx;
-	dec.swr_ctx = swr;
-	dec.pkt = avcodec::av_packet_alloc();
-	dec.frame = avutil::av_frame_alloc();
-	dec.stream_idx = stream_idx;
-	dec.total_frames = total_frames;
-	dec.eof_reached = false;
-	return dec;
+	return mem::new(FfmpegDecoder, {
+		.fmt_ctx = fmt,
+		.codec_ctx = codec_ctx,
+		.swr_ctx = swr,
+		.pkt = avcodec::av_packet_alloc(),
+		.frame = avutil::av_frame_alloc(),
+		.stream_idx = stream_idx,
+		.total_frames = total_frames
+	});
 }
 
-fn void ffmpeg_decoder_close(FfmpegDecoder* dec)
+fn long FfmpegDecoder.frame_count(&self) @dynamic => self.total_frames;
+
+fn void FfmpegDecoder.close(&self) @dynamic
 {
-	if (dec == null) return;
-	if (dec.frame != null) avutil::av_frame_free(&dec.frame);
-	if (dec.pkt != null) avcodec::av_packet_free(&dec.pkt);
-	if (dec.swr_ctx != null) swresample::swr_free(&dec.swr_ctx);
-	if (dec.codec_ctx != null) avcodec::free_context(&dec.codec_ctx);
-	if (dec.fmt_ctx != null) avformat::close_input(&dec.fmt_ctx);
-	mem::free(dec);
+	avutil::av_frame_free(&self.frame);
+	avcodec::av_packet_free(&self.pkt);
+	swresample::swr_free(&self.swr_ctx);
+	avcodec::free_context(&self.codec_ctx);
+	avformat::close_input(&self.fmt_ctx);
+	mem::free(self);
 }
 
-fn void ffmpeg_decoder_seek(FfmpegDecoder* dec, ulong frame_target)
+fn void FfmpegDecoder.seek(&self, long frame_target) @dynamic
 {
-	if (dec == null || dec.fmt_ctx == null) return;
-	AVStream* stream = dec.fmt_ctx.streams[dec.stream_idx];
+	AVStream* stream = self.fmt_ctx.streams[self.stream_idx];
 	double sec = (double)frame_target / AUDIO_SAMPLE_RATE;
 	long ts = (long)(sec * stream.time_base.den / stream.time_base.num);
-	avformat::av_seek_frame(dec.fmt_ctx, dec.stream_idx, ts, AVSEEK_FLAG_BACKWARD);
-	avcodec::flush_buffers(dec.codec_ctx);
-	swresample::swr_init(dec.swr_ctx);
-	dec.eof_reached = false;
+	avformat::av_seek_frame(self.fmt_ctx, self.stream_idx, ts, AVSEEK_FLAG_BACKWARD);
+	avcodec::flush_buffers(self.codec_ctx);
+	swresample::swr_init(self.swr_ctx);
+	self.eof_reached = false;
 }
 
-fn ulong ffmpeg_decoder_read(FfmpegDecoder* dec, void* p_buf, ulong frames_to_read)
+<*
+ Resamples into `out`; without `input` it drains what the resampler has buffered.
+
+ @return "The number of frames written"
+*>
+fn long FfmpegDecoder.convert(&self, float* out, long max_frames, char** input = null, int input_frames = 0)
 {
-	if (dec == null || dec.fmt_ctx == null) return 0;
-	ulong total_read = 0;
+	char* out_bytes = (char*)out;
+	int converted = swresample::swr_convert(self.swr_ctx, &out_bytes, (int)max_frames, input, input_frames);
+	return math::max(converted, 0);
+}
 
-	while (total_read < frames_to_read)
+fn long FfmpegDecoder.read(&self, float* out, long frames_to_read) @dynamic
+{
+	long total_read = 0;
+
+	while (true)
 	{
-		char* out_ptr = (char*)p_buf + total_read * AUDIO_FRAME_BYTES;
-		int converted = swresample::swr_convert(dec.swr_ctx, &out_ptr, (int)(frames_to_read - total_read), null, 0);
-		if (converted > 0)
+		total_read += self.convert(out + total_read * AUDIO_CHANNELS, frames_to_read - total_read);
+		if (total_read >= frames_to_read) break;
+
+		if (avcodec::receive_frame(self.codec_ctx, self.frame) == 0)
 		{
-			total_read += (ulong)converted;
+			total_read += self.convert(out + total_read * AUDIO_CHANNELS, frames_to_read - total_read, self.frame.extended_data, self.frame.nb_samples);
+			avutil::av_frame_unref(self.frame);
 			if (total_read >= frames_to_read) break;
-		}
-
-		int ret = avcodec::receive_frame(dec.codec_ctx, dec.frame);
-		if (ret == 0)
-		{
-			out_ptr = (char*)p_buf + total_read * AUDIO_FRAME_BYTES;
-			converted = swresample::swr_convert(dec.swr_ctx, &out_ptr, (int)(frames_to_read - total_read), (char**)dec.frame.extended_data, dec.frame.nb_samples);
-			avutil::av_frame_unref(dec.frame);
-			if (converted > 0)
-			{
-				total_read += (ulong)converted;
-			}
 			continue;
 		}
 
-		if (dec.eof_reached) break;
+		if (self.eof_reached) break;
 
-		int read_ret = avformat::av_read_frame(dec.fmt_ctx, dec.pkt);
-		if (read_ret < 0)
+		if (avformat::av_read_frame(self.fmt_ctx, self.pkt) < 0)
 		{
-			dec.eof_reached = true;
-			avcodec::send_packet(dec.codec_ctx, null);
+			self.eof_reached = true;
+			avcodec::send_packet(self.codec_ctx, null);
 			continue;
 		}
 
-		if (dec.pkt.stream_index == dec.stream_idx)
+		if (self.pkt.stream_index == self.stream_idx)
 		{
-			avcodec::send_packet(dec.codec_ctx, dec.pkt);
+			avcodec::send_packet(self.codec_ctx, self.pkt);
 		}
-		avcodec::av_packet_unref(dec.pkt);
+		avcodec::av_packet_unref(self.pkt);
 	}
 
 	return total_read;
@@ -424,98 +391,31 @@ fn ulong ffmpeg_decoder_read(FfmpegDecoder* dec, void* p_buf, ulong frames_to_re
 // Unified Audio Decoder & Prober
 // ─────────────────────────────────────────────────────────────────────────────
 
-alias AudioCloseFn = fn void(void* dec);
-alias AudioSeekFn  = fn void(void* dec, ulong frame_target);
-alias AudioReadFn  = fn ulong(void* dec, void* p_buf, ulong frames_to_read);
-
-struct MidiDecoder
-{
-	Tsf* synth;
-	TmlMessage* messages;
-	TmlMessage* current_msg;
-	ulong total_frames;
-	ulong current_frame;
-	bool eof_reached;
-}
-
-struct AudioDecoder
-{
-	void* handle;
-	AudioCloseFn fn_close;
-	AudioSeekFn  fn_seek;
-	AudioReadFn  fn_read;
-	ulong total_frames;
-}
-
-fn void AudioDecoder.close(&self)
-{
-	if (self.handle != null && self.fn_close != null) self.fn_close(self.handle);
-	self.handle = null;
-}
-
-fn void AudioDecoder.seek(&self, ulong frame_target)
-{
-	if (self.handle != null && self.fn_seek != null) self.fn_seek(self.handle, frame_target);
-}
-
-fn ulong AudioDecoder.read(&self, void* p_buf, ulong frames_to_read)
-{
-	if (self.handle == null || self.fn_read == null) return 0;
-	return self.fn_read(self.handle, p_buf, frames_to_read);
-}
-
 struct AudioProbeInfo
 {
-	ulong total_frames;
-	char[MAX_TRACK_NAME_BYTES] display_name;
+	long total_frames;
+	String display_name;
 }
 
 fn String? ffmpeg_get_tag(AVFormatContext* fmt, AVStream* stream, ZString key)
 {
-	if (fmt != null && fmt.metadata != null)
+	AVDictionary*[*] sources = { fmt.metadata, stream ? stream.metadata : null };
+	foreach (metadata : sources)
 	{
-		avutil::AVDictionaryEntry* entry = avutil::av_dict_get(fmt.metadata, key, null, 0);
-		if (entry != null && entry.value != null)
-		{
-			String val = ((ZString)entry.value).str_view().trim();
-			if (val.len > 0) return val;
-		}
-	}
-	if (stream != null && stream.metadata != null)
-	{
-		avutil::AVDictionaryEntry* entry = avutil::av_dict_get(stream.metadata, key, null, 0);
-		if (entry != null && entry.value != null)
-		{
-			String val = ((ZString)entry.value).str_view().trim();
-			if (val.len > 0) return val;
-		}
+		AVDictionaryEntry* entry = avutil::av_dict_get(metadata, key, null, 0);
+		if (entry == null) continue;
+		String value = entry.value.str_view().trim();
+		if (value) return value;
 	}
 	return NOT_FOUND~;
 }
 
-fn void ffmpeg_log_metadata(String path, AVFormatContext* fmt, AVStream* stream)
+fn void ffmpeg_log_metadata(String path, String source, AVDictionary* metadata)
 {
-	if (fmt != null && fmt.metadata != null)
+	AVDictionaryEntry* entry = null;
+	while ((entry = avutil::av_dict_get(metadata, "", entry, avutil::AV_DICT_IGNORE_SUFFIX)) != null)
 	{
-		avutil::AVDictionaryEntry* entry = null;
-		while ((entry = avutil::av_dict_get(fmt.metadata, "", entry, avutil::AV_DICT_IGNORE_SUFFIX)) != null)
-		{
-			if (entry.key != null && entry.value != null)
-			{
-				log::info("[%s] fmt tag: '%s' = '%s'", path, (ZString)entry.key, (ZString)entry.value, category: log::CATEGORY_AUDIO);
-			}
-		}
-	}
-	if (stream != null && stream.metadata != null)
-	{
-		avutil::AVDictionaryEntry* entry = null;
-		while ((entry = avutil::av_dict_get(stream.metadata, "", entry, avutil::AV_DICT_IGNORE_SUFFIX)) != null)
-		{
-			if (entry.key != null && entry.value != null)
-			{
-				log::info("[%s] stream tag: '%s' = '%s'", path, (ZString)entry.key, (ZString)entry.value, category: log::CATEGORY_AUDIO);
-			}
-		}
+		log::info("[%s] %s tag: '%s' = '%s'", path, source, entry.key, entry.value, category: log::CATEGORY_AUDIO);
 	}
 }
 
@@ -525,57 +425,39 @@ fn String? ffmpeg_format_tags(AVFormatContext* fmt, AVStream* stream, String pat
 	String? album  = ffmpeg_get_tag(fmt, stream, "album");
 	String? title  = ffmpeg_get_tag(fmt, stream, "title");
 
-	DString ds;
-	ds.tinit(MAX_TRACK_NAME_BYTES);
+	List{String} parts;
+	parts.tinit();
+	if (try artist) parts.push(artist);
+	if (try album) parts.push(album);
+	if (try title) parts.push(title);
 
-	if (try ar = artist) ds.append_string(ar);
-	if (try al = album)
-	{
-		if (ds.len() > 0) ds.append_string(" - ");
-		ds.append_string(al);
-	}
-	if (try t = title)
-	{
-		if (ds.len() > 0) ds.append_string(" - ");
-		ds.append_string(t);
-	}
-
-	if (ds.len() == 0) return NOT_FOUND~;
-
-	if (!@ok(artist) || !@ok(album) || !@ok(title))
-	{
-		String filename = path.file_tbasename() ?? path;
-		ds.append_string(" - ");
-		ds.append_string(filename);
-	}
-
-	return ds.str_view();
+	if (parts.is_empty()) return NOT_FOUND~;
+	if (parts.len() < 3) parts.push(path.file_tbasename() ?? path);
+	return string::tjoin(parts.array_view(), " - ");
 }
 
 fn AudioProbeInfo? midi_probe(String path) => @pool()
 {
-	TmlMessage* msgs = tml::load_filename(path.zstr_tcopy());
-	if (msgs == null) return NOT_FOUND~;
+	TmlMessage* msgs = tml::load_filename(path.zstr_tcopy()) ?: NOT_FOUND~!;
 	defer tml::free(msgs);
 
-	AudioProbeInfo info;
-	info.total_frames = midi_calculate_frames(msgs);
-	if (info.total_frames == 0) return NOT_FOUND~;
-	return info;
+	long total_frames = midi_calculate_frames(msgs);
+	if (total_frames == 0) return NOT_FOUND~;
+	return { .total_frames = total_frames };
 }
 
-fn AudioProbeInfo? ffmpeg_probe(String path) => @pool()
+<* @param allocator : "Allocates the display name" *>
+fn AudioProbeInfo? ffmpeg_probe(Allocator allocator, String path) => @pool()
 {
-	AVFormatContext* fmt = ffmpeg_open_context(path) ?? null;
-	if (fmt == null) return NOT_FOUND~;
+	AVFormatContext* fmt = ffmpeg_open_context(path)!;
 	defer avformat::close_input(&fmt);
 
-	(void)avformat::find_stream_info(fmt, null);
+	avformat::find_stream_info(fmt, null);
 
 	int stream_idx = avformat::av_find_best_stream(fmt, AVMEDIA_TYPE_AUDIO, -1, -1, null, 0);
 	AVStream* stream = (stream_idx >= 0) ? fmt.streams[stream_idx] : null;
 
-	ulong total_frames = ffmpeg_stream_frames(fmt, stream);
+	long total_frames = ffmpeg_stream_frames(fmt, stream);
 	if (total_frames == 0)
 	{
 		total_frames = ffmpeg_stream_frames(fmt, null);
@@ -585,15 +467,13 @@ fn AudioProbeInfo? ffmpeg_probe(String path) => @pool()
 	AudioProbeInfo info;
 	info.total_frames = total_frames;
 
-	ffmpeg_log_metadata(path, fmt, stream);
+	ffmpeg_log_metadata(path, "fmt", fmt.metadata);
+	if (stream != null) ffmpeg_log_metadata(path, "stream", stream.metadata);
 
-	String? tags = ffmpeg_format_tags(fmt, stream, path);
-	if (try name = tags)
+	if (try name = ffmpeg_format_tags(fmt, stream, path))
 	{
-		sz copy_len = math::min(name.len, MAX_TRACK_NAME_BYTES - 1);
-		info.display_name[:copy_len] = name[:copy_len];
-		info.display_name[copy_len] = 0;
-		log::info("[%s] Parsed display name: '%s'", path, (ZString)&info.display_name[0], category: log::CATEGORY_AUDIO);
+		info.display_name = name.copy(allocator);
+		log::info("[%s] Parsed display name: '%s'", path, name, category: log::CATEGORY_AUDIO);
 	}
 	else
 	{
@@ -603,49 +483,12 @@ fn AudioProbeInfo? ffmpeg_probe(String path) => @pool()
 	return info;
 }
 
-fn AudioProbeInfo? audio_probe_file(String path) => @pool()
+fn AudioProbeInfo? audio_probe_file(Allocator allocator, String path) => is_midi_path(path) ? midi_probe(path) : ffmpeg_probe(allocator, path);
+
+fn AudioDecoder? audio_decoder_open(String path)
 {
-	if (is_midi_path(path)) return midi_probe(path);
-	return ffmpeg_probe(path);
-}
-
-fn AudioDecoder*? audio_decoder_open(String path) => @pool()
-{
-	if (is_midi_path(path))
-	{
-		MidiDecoder* midi = midi_decoder_open(path) ?? null;
-		if (midi == null) return null;
-
-		AudioDecoder* dec = mem::new(AudioDecoder);
-		*dec = {
-			.handle = midi,
-			.fn_close = (AudioCloseFn)&midi_decoder_close,
-			.fn_seek  = (AudioSeekFn)&midi_decoder_seek,
-			.fn_read  = (AudioReadFn)&midi_decoder_read,
-			.total_frames = midi.total_frames
-		};
-		return dec;
-	}
-
-	FfmpegDecoder* ffmpeg = ffmpeg_decoder_open(path) ?? null;
-	if (ffmpeg == null) return null;
-
-	AudioDecoder* dec = mem::new(AudioDecoder);
-	*dec = {
-		.handle = ffmpeg,
-		.fn_close = (AudioCloseFn)&ffmpeg_decoder_close,
-		.fn_seek  = (AudioSeekFn)&ffmpeg_decoder_seek,
-		.fn_read  = (AudioReadFn)&ffmpeg_decoder_read,
-		.total_frames = ffmpeg.total_frames
-	};
-	return dec;
-}
-
-fn void audio_decoder_close(AudioDecoder* dec)
-{
-	if (dec == null) return;
-	dec.close();
-	mem::free(dec);
+	if (is_midi_path(path)) return midi_decoder_open(path)!;
+	return ffmpeg_decoder_open(path)!;
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -654,11 +497,10 @@ fn void audio_decoder_close(AudioDecoder* dec)
 
 struct AudioEngine
 {
-	uint loaded_token;
 	float volume;
 	bool is_playing;
 
-	AudioDecoder* decoder;
+	AudioDecoder decoder;
 	MaAudioRingBuffer rb;
 	bool rb_initialized;
 	Thread disk_thread;
@@ -668,8 +510,8 @@ struct AudioEngine
 
 	long requested_seek;
 
-	ulong track_frames;
-	ulong track_cursor;
+	long track_frames;
+	long track_cursor;
 	bool is_track_loaded;
 	bool decoder_eof;
 	bool track_eof;
@@ -678,13 +520,18 @@ struct AudioEngine
 	uint scope_write_idx;
 }
 
-fn void AudioEngine.reset_rb(&self)
+<* Drops the buffered audio and continues from `frame`. Requires `stream_lock`. *>
+fn void AudioEngine.reset_position(&self, long frame)
 {
 	if (self.rb_initialized)
 	{
 		self.rb.rb.head = 0;
 		self.rb.rb.tail = 0;
 	}
+	self.track_cursor = frame;
+	self.decoder_eof = false;
+	self.track_eof = false;
+	self.requested_seek = -1;
 }
 
 fn void AudioEngine.pause_and_lock(&self)
@@ -701,17 +548,14 @@ fn void AudioEngine.unlock_and_resume(&self)
 
 fn void AudioEngine.close_decoder(&self)
 {
-	if (self.decoder != null)
-	{
-		audio_decoder_close(self.decoder);
-		self.decoder = null;
-	}
+	if (!self.decoder) return;
+	self.decoder.close();
+	self.decoder = {};
 }
 
-fn bool AudioEngine.play_file(&self, uint token, String path) => @pool()
+fn void? AudioEngine.play_file(&self, String path)
 {
-	AudioDecoder* new_decoder = audio_decoder_open(path) ?? null;
-	if (new_decoder == null) return false;
+	AudioDecoder new_decoder = audio_decoder_open(path)!;
 
 	self.pause_and_lock();
 	self.close_decoder();
@@ -722,26 +566,18 @@ fn bool AudioEngine.play_file(&self, uint token, String path) => @pool()
 		ma::audio_ring_buffer_init(&rb_cfg, &self.rb);
 		self.rb_initialized = true;
 	}
-	else
-	{
-		self.reset_rb();
-	}
 
-	self.loaded_token    = token;
+	self.reset_position(0);
 	self.decoder         = new_decoder;
-	self.track_frames    = new_decoder.total_frames;
-	self.track_cursor    = 0;
-	self.decoder_eof     = false;
-	self.track_eof       = false;
+	self.track_frames    = new_decoder.frame_count();
 	self.is_track_loaded = true;
 	self.is_playing      = true;
 
-	log::info("Play [%d] '%s' (frames: %d)", token, path, new_decoder.total_frames, category: log::CATEGORY_AUDIO);
+	log::info("Play '%s' (frames: %d)", path, self.track_frames, category: log::CATEGORY_AUDIO);
 
-	(void)self.buffer_needed.signal();
+	self.buffer_needed.signal();
 	self.unlock_and_resume();
 	gfx::wake();
-	return true;
 }
 
 fn void AudioEngine.unload(&self)
@@ -749,37 +585,12 @@ fn void AudioEngine.unload(&self)
 	self.pause_and_lock();
 
 	self.close_decoder();
-	self.reset_rb();
-	self.loaded_token    = 0;
-	self.track_cursor    = 0;
+	self.reset_position(0);
 	self.track_frames    = 0;
-	self.decoder_eof     = false;
-	self.track_eof       = false;
 	self.is_playing      = false;
 	self.is_track_loaded = false;
 
 	log::info("Unloaded audio", category: log::CATEGORY_AUDIO);
-
-	self.unlock_and_resume();
-}
-
-fn void AudioEngine.stop(&self)
-{
-	if (!self.is_track_loaded) return;
-
-	self.pause_and_lock();
-
-	if (self.decoder != null)
-	{
-		self.decoder.seek(0);
-	}
-	self.reset_rb();
-	self.track_cursor = 0;
-	self.decoder_eof = false;
-	self.track_eof = false;
-	self.is_playing = false;
-
-	log::info("Stopped playback (rewound to 0)", category: log::CATEGORY_AUDIO);
 
 	self.unlock_and_resume();
 }
@@ -790,9 +601,7 @@ fn void AudioEngine.toggle(&self)
 	log::info("Playback toggled: is_playing=%s", self.is_playing, category: log::CATEGORY_AUDIO);
 	if (self.is_playing)
 	{
-		self.stream_lock.lock();
-		(void)self.buffer_needed.signal();
-		self.stream_lock.unlock();
+		self.stream_lock.@in_lock() { self.buffer_needed.signal(); };
 	}
 	else
 	{
@@ -800,43 +609,45 @@ fn void AudioEngine.toggle(&self)
 	}
 }
 
-fn void AudioEngine.seek_absolute(&self, ulong frame_target)
+fn void AudioEngine.seek_absolute(&self, long frame_target)
 {
 	if (!self.is_track_loaded) return;
-	ulong target = math::clamp(frame_target, (ulong)0, self.track_frames);
-
-	self.stream_lock.lock();
-	self.requested_seek = (long)target;
-	(void)self.buffer_needed.signal();
-	self.stream_lock.unlock();
-
+	self.stream_lock.@in_lock()
+	{
+		self.requested_seek = math::min(frame_target, self.track_frames);
+		self.buffer_needed.signal();
+	};
 	gfx::wake();
 }
 
 fn void AudioEngine.seek_relative(&self, float seconds)
 {
 	if (!self.is_track_loaded) return;
-	log::debug("seek sec=%f cursor=%d req=%d frames=%d", seconds, (long)self.track_cursor, self.requested_seek, (long)self.track_frames, category: log::CATEGORY_AUDIO);
-	long delta = (long)(seconds * AUDIO_SAMPLE_RATE);
-	long target = (long)self.track_cursor + delta;
-	if (target < 0) target = 0;
-	self.seek_absolute((ulong)target);
+	log::debug("seek sec=%f cursor=%d req=%d frames=%d", seconds, self.track_cursor, self.requested_seek, self.track_frames, category: log::CATEGORY_AUDIO);
+	long target = self.track_cursor + (long)(seconds * AUDIO_SAMPLE_RATE);
+	self.seek_absolute(math::max(target, 0L));
 }
 
-fn void audio_callback(MaDevice* p_device, void* p_output, void* p_input, uint frame_count)
+<* Records the mono mix of the output for the oscilloscope. *>
+fn void AudioEngine.capture_scope(&self, float* out, uint frame_count)
 {
-	(void)p_input;
-	AudioEngine* audio = (AudioEngine*)p_device.p_user_data;
-	float* out = (float*)p_output;
-
-	if (audio == null || !audio.is_playing || !audio.is_track_loaded || !audio.rb_initialized)
+	for (uint frame = 0; frame < frame_count; frame++)
 	{
-		out[:frame_count * 2] = 0.0f;
-		for (uint i = 0; i < frame_count; i++)
-		{
-			uint idx = (audio.scope_write_idx++) % SCOPE_SIZE;
-			audio.scope_buffer[idx] = 0.0f;
-		}
+		float left = out[frame * AUDIO_CHANNELS];
+		float right = out[frame * AUDIO_CHANNELS + 1];
+		self.scope_buffer[self.scope_write_idx++ % SCOPE_SIZE] = (left + right) * 0.5f;
+	}
+}
+
+fn void audio_callback(MaDevice* p_device, void* p_output, void* p_input @unused, uint frame_count)
+{
+	AudioEngine* audio = p_device.p_user_data;
+	float* out = p_output;
+
+	if (!audio.is_playing || !audio.is_track_loaded || !audio.rb_initialized)
+	{
+		out[:frame_count * AUDIO_CHANNELS] = 0.0f;
+		audio.capture_scope(out, frame_count);
 		return;
 	}
 
@@ -848,41 +659,31 @@ fn void audio_callback(MaDevice* p_device, void* p_output, void* p_input, uint f
 		uint mapped = ma::audio_ring_buffer_map_consume(&audio.rb, frames_to_read, &p_buf);
 		if (mapped == 0) break;
 
-		mem::copy((char*)out + total_read * AUDIO_FRAME_BYTES, p_buf, (sz)(mapped * AUDIO_FRAME_BYTES));
+		mem::copy(out + total_read * AUDIO_CHANNELS, p_buf, (sz)(mapped * AUDIO_FRAME_BYTES));
 		ma::audio_ring_buffer_unmap_consume(&audio.rb, mapped);
 		total_read += mapped;
 	}
 
 	if (!audio.decoder_eof)
 	{
-		(void)audio.buffer_needed.signal();
+		audio.buffer_needed.signal();
 	}
-	else if (ma::ring_buffer_length(&audio.rb.rb) == 0 && !audio.track_eof)
+	else if (ma::ring_buffer_length(&audio.rb.rb) == 0 && !audio.track_eof && audio.requested_seek < 0)
 	{
 		audio.track_eof = true;
-		(void)audio.buffer_needed.signal();
 		gfx::wake();
 	}
 
 	if (audio.volume != 1.0f)
 	{
-		for (uint i = 0; i < total_read * 2; i++)
-		{
-			out[i] *= audio.volume;
-		}
+		foreach (&sample : out[:total_read * AUDIO_CHANNELS]) *sample *= audio.volume;
 	}
 
-	out[total_read * 2 : (frame_count - total_read) * 2] = 0.0f;
+	out[total_read * AUDIO_CHANNELS : (frame_count - total_read) * AUDIO_CHANNELS] = 0.0f;
 
 	audio.track_cursor += total_read;
 
-	for (uint i = 0; i < frame_count; i++)
-	{
-		float l = out[i * 2 + 0];
-		float r = out[i * 2 + 1];
-		uint idx = (audio.scope_write_idx++) % SCOPE_SIZE;
-		audio.scope_buffer[idx] = (l + r) * 0.5f;
-	}
+	audio.capture_scope(out, frame_count);
 }
 
 const uint DISK_STREAM_CHUNK_FRAMES     = 4096;
@@ -895,18 +696,14 @@ const uint DISK_STREAM_MIN_AVAIL_FRAMES = 2048;
 *>
 fn bool AudioEngine.stream_chunk(&self)
 {
-	if (self.requested_seek >= 0 && self.decoder != null)
+	if (self.requested_seek >= 0 && self.decoder)
 	{
-		ulong target = (ulong)self.requested_seek;
-		self.requested_seek = -1;
+		long target = self.requested_seek;
 		self.decoder.seek(target);
-		self.reset_rb();
-		self.track_cursor = target;
-		self.decoder_eof = false;
-		self.track_eof = false;
+		self.reset_position(target);
 	}
 
-	if (!self.is_track_loaded || self.decoder == null || !self.rb_initialized || self.decoder_eof) return false;
+	if (!self.is_track_loaded || !self.decoder || !self.rb_initialized || self.decoder_eof) return false;
 
 	uint avail = ma::ring_buffer_capacity(&self.rb.rb) - ma::ring_buffer_length(&self.rb.rb);
 	if (avail < DISK_STREAM_MIN_AVAIL_FRAMES) return false;
@@ -916,14 +713,14 @@ fn bool AudioEngine.stream_chunk(&self)
 	uint mapped = ma::audio_ring_buffer_map_produce(&self.rb, to_write, &p_buf);
 	if (mapped == 0) return false;
 
-	ulong frames_read = self.decoder.read(p_buf, (ulong)mapped);
+	long frames_read = self.decoder.read(p_buf, mapped);
 
 	if (frames_read > 0)
 	{
 		ma::audio_ring_buffer_unmap_produce(&self.rb, (uint)frames_read);
 	}
 
-	if (frames_read < (ulong)mapped)
+	if (frames_read < mapped)
 	{
 		self.decoder_eof = true;
 		return false;
@@ -931,35 +728,13 @@ fn bool AudioEngine.stream_chunk(&self)
 	return true;
 }
 
-fn void handle_track_end()
-{
-	state.audio.track_eof = false;
-	if (state.repeat_mode)
-	{
-		state.audio.seek_absolute(0);
-		state.audio.is_playing = true;
-	}
-	else
-	{
-		play_next_track();
-	}
-}
-
 fn int disk_stream_worker(void* arg) => @pool_init(mem, 64 * 1024)
 {
-	AudioEngine* audio = (AudioEngine*)arg;
+	AudioEngine* audio = arg;
 
 	audio.stream_lock.lock();
 	while (audio.disk_thread_running)
 	{
-		if (audio.track_eof)
-		{
-			audio.stream_lock.unlock();
-			handle_track_end();
-			audio.stream_lock.lock();
-			continue;
-		}
-
 		if (!audio.stream_chunk()) audio.buffer_needed.wait(&audio.stream_lock);
 	}
 	audio.stream_lock.unlock();

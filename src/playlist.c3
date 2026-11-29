@@ -1,95 +1,130 @@
 module c3aud;
-import std, tray;
+import std;
 
-const sz MAX_TRACK_NAME_BYTES = 256;
+const sz MAX_FILTER_BYTES = 63;
 
 struct PlaylistItem
 {
 	uint token;
 	String path;
-	char[MAX_TRACK_NAME_BYTES] name;
-	ulong total_frames;
-	char[8] dur_str;
+	String name;
+	long total_frames;
 	bool selected;
 }
 
-fn String PlaylistItem.name_view(&self) => ((ZString)&self.name[0]).str_view();
-
-fn void PlaylistItem.destroy(&self)
+<* Replaces invalid bytes with U+FFFD. D-Bus aborts the app on invalid UTF-8. *>
+fn String copy_valid_utf8(Allocator allocator, String s) => @pool()
 {
-	if (self.token == state.audio.loaded_token)
+	DString out;
+	out.init(tmem, s.len);
+	while (s.len > 0)
 	{
-		state.audio.unload();
-	}
-	if (self.total_frames == 0)
-	{
-		state.unprobed_count--;
-	}
-	if (self.path.ptr != null)
-	{
-		mem::free(self.path.ptr);
-		self.path = "";
-	}
-}
-
-fn void set_playlist_item_frames(PlaylistItem* item, ulong frames)
-{
-	item.total_frames = frames > 0 ? frames : 1;
-	if (frames > 1)
-	{
-		float dur_s = (float)frames / AUDIO_SAMPLE_RATE;
-		io::bprintf(&item.dur_str, "%02d:%02d", (int)dur_s / 60, (int)dur_s % 60);
-	}
-	else
-	{
-		item.dur_str = "--:--\0\0";
-	}
-}
-
-fn int playlist_find_index_by_token(uint token)
-{
-	if (token == 0) return -1;
-	for (int i = 0; i < (int)state.playlist.len(); i++)
-	{
-		if (state.playlist[i].token == token) return i;
-	}
-	return -1;
-}
-
-fn int playlist_get_current_index()
-{
-	return playlist_find_index_by_token(state.audio.loaded_token);
-}
-
-fn int playlist_view_count()
-{
-	if (state.filter_active) return (int)state.filtered_indices.len();
-	return (int)state.playlist.len();
-}
-
-fn int playlist_view_to_real_index(int view_idx)
-{
-	if (state.filter_active)
-	{
-		if (view_idx >= 0 && view_idx < (int)state.filtered_indices.len())
+		sz read = s.len;
+		Char32? c = conv::utf8_to_char32(s.ptr, &read);
+		if (catch c)
 		{
-			return state.filtered_indices[view_idx];
+			out.append_char32(0xFFFD);
+			s = s[1..];
+			continue;
 		}
-		return -1;
+		out.append_char32(c);
+		s = s[read..];
 	}
-	if (view_idx >= 0 && view_idx < (int)state.playlist.len())
+	return out.str_view().copy(allocator);
+}
+
+fn void PlaylistItem.rename(&self, String name)
+{
+	mem::free(self.name);
+	self.name = copy_valid_utf8(mem, name);
+}
+
+fn void PlaylistItem.free(&self)
+{
+	mem::free(self.path);
+	mem::free(self.name);
+}
+
+// Temp allocated.
+fn String PlaylistItem.duration_text(&self)
+{
+	if (self.total_frames <= 1) return "--:--";
+	long dur_s = self.total_frames / AUDIO_SAMPLE_RATE;
+	return string::tformat("%02d:%02d", dur_s / 60, dur_s % 60);
+}
+
+<* Tracks, selection, filter and play order. Knows nothing about audio or UI. *>
+struct Playlist
+{
+	List{PlaylistItem} items;
+	uint next_token;
+	uint current_token;
+	int selected_idx;
+	int anchor_idx;
+
+	bool repeat_mode;
+	bool shuffle_mode;
+	List{int} shuffle_order;
+	int shuffle_pos;
+	DefaultRandom rng;
+
+	int probe_cursor;
+	int unprobed_count;
+
+	bool filter_active;
+	DString filter_text;
+	List{int} filtered_indices;
+}
+
+fn void Playlist.init(&self)
+{
+	*self = { .next_token = 1, .selected_idx = -1, .anchor_idx = -1 };
+	self.items.init(mem);
+	self.shuffle_order.init(mem);
+	self.filtered_indices.init(mem);
+	self.filter_text.init(mem);
+	random::seed_entropy(&self.rng);
+}
+
+fn void Playlist.free(&self)
+{
+	foreach (&item : self.items) item.free();
+	self.items.free();
+	self.shuffle_order.free();
+	self.filtered_indices.free();
+	self.filter_text.free();
+}
+
+fn int Playlist.count(&self) => (int)self.items.len();
+fn int Playlist.view_count(&self) => self.filter_active ? (int)self.filtered_indices.len() : self.count();
+
+<* @return "Index of the loaded track, or -1" *>
+fn int Playlist.current_index(&self)
+{
+	if (self.current_token == 0) return -1;
+	foreach (int idx, &item : self.items)
 	{
-		return view_idx;
+		if (item.token == self.current_token) return idx;
 	}
 	return -1;
 }
 
-fn int playlist_real_to_view_index(int real_idx)
+fn int Playlist.view_to_real_index(&self, int view_idx)
+{
+	if (view_idx < 0 || view_idx >= self.view_count()) return -1;
+	return self.filter_active ? self.filtered_indices[view_idx] : view_idx;
+}
+
+fn int Playlist.real_to_view_index(&self, int real_idx)
 {
 	if (real_idx < 0) return -1;
-	if (!state.filter_active) return real_idx;
-	return (int)(state.filtered_indices.index_of(real_idx) ?? -1);
+	if (!self.filter_active) return real_idx;
+	return (int)(self.filtered_indices.index_of(real_idx) ?? -1);
 }
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Filter
+// ─────────────────────────────────────────────────────────────────────────────
 
 fn char fold_char(Char32 cp)
 {
@@ -107,165 +142,236 @@ fn char fold_char(Char32 cp)
 	}
 }
 
-fn sz fold_string(char[] out, String in)
+// Temp allocated.
+fn String fold_string(String in)
 {
-	sz out_len = 0;
+	char[] out = mem::talloc_array(char, in.len);
+	sz len = 0;
 	StringIterator it = in.iterator();
 	while (try cp = it.next())
 	{
-		if (out_len >= out.len) break;
 		char fc = fold_char(cp);
-		if (fc != 0) out[out_len++] = fc;
+		if (fc != 0) out[len++] = fc;
 	}
-	return out_len;
+	return (String)out[:len];
 }
 
-fn bool filter_match_name(String text, String pattern)
+fn void Playlist.apply_filter(&self) => @pool()
 {
-	if (pattern.len == 0) return true;
+	self.filtered_indices.clear();
+	String pattern = fold_string(self.filter_text.str_view());
 
-	char[MAX_TRACK_NAME_BYTES] f_text;
-	sz t_len = fold_string(&f_text, text);
-
-	char[64] f_pat;
-	sz p_len = fold_string(&f_pat, pattern);
-
-	if (p_len == 0) return true;
-	return ((String)f_text[:t_len]).contains((String)f_pat[:p_len]);
-}
-
-fn void filter_apply()
-{
-	state.filtered_indices.clear();
-	String pattern = ((ZString)&state.filter_text[0]).str_view();
-
-	for (int i = 0; i < (int)state.playlist.len(); i++)
+	foreach (int idx, &item : self.items)
 	{
-		if (filter_match_name(state.playlist[i].name_view(), pattern))
+		@pool()
 		{
-			state.filtered_indices.push(i);
-		}
+			if (fold_string(item.name).contains(pattern)) self.filtered_indices.push(idx);
+		};
 	}
 
-	state.scroll_row = 0;
-	if (state.filtered_indices.len() > 0)
+	if (self.filtered_indices.len() > 0)
 	{
-		playlist_select_single(state.filtered_indices[0]);
+		self.select_single(self.filtered_indices[0]);
 	}
 	else
 	{
-		state.selected_track_idx = -1;
-		state.selection_anchor_idx = -1;
-	}
-	gfx::wake();
-}
-
-fn void filter_deactivate()
-{
-	state.filter_active = false;
-	state.filter_len = 0;
-	state.filter_text = {};
-	state.filtered_indices.clear();
-	ensure_track_visible(state.selected_track_idx);
-	gfx::wake();
-}
-
-fn void filter_append_codepoint(Char32 cp)
-{
-	sz rem = state.filter_text.len - 1 - state.filter_len;
-	if (try n = conv::char32_to_utf8(cp, state.filter_text[state.filter_len : rem]))
-	{
-		state.filter_active = true;
-		state.filter_len += n;
-		state.filter_text[state.filter_len] = 0;
-		filter_apply();
+		self.selected_idx = -1;
+		self.anchor_idx = -1;
 	}
 }
 
-fn void filter_backspace()
+fn void Playlist.clear_filter(&self)
 {
-	if (!state.filter_active) return;
-	if (state.filter_len > 0)
+	self.filter_active = false;
+	self.filter_text.clear();
+	self.filtered_indices.clear();
+}
+
+<* @return "False if the filter did not change" *>
+fn bool Playlist.append_filter(&self, Char32 cp)
+{
+	sz len = self.filter_text.len();
+	self.filter_text.append_char32(cp);
+	if (self.filter_text.len() > MAX_FILTER_BYTES)
 	{
-		state.filter_len--;
-		while (state.filter_len > 0 && (state.filter_text[state.filter_len] & 0xC0) == 0x80)
+		self.filter_text.chop(len);
+		return false;
+	}
+	self.filter_active = true;
+	self.apply_filter();
+	return true;
+}
+
+<* @return "False if the filter did not change" *>
+fn bool Playlist.backspace_filter(&self)
+{
+	sz len = self.filter_text.len();
+	if (!self.filter_active || len == 0) return false;
+
+	len--;
+	while (len > 0 && (self.filter_text[len] & 0xC0) == 0x80) len--;
+	self.filter_text.chop(len);
+	self.apply_filter();
+	return true;
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Selection
+// ─────────────────────────────────────────────────────────────────────────────
+
+fn void Playlist.select_single(&self, int idx)
+{
+	int count = self.count();
+	if (count == 0) return;
+	idx = math::clamp(idx, 0, count - 1);
+
+	foreach (int item_idx, &item : self.items) item.selected = item_idx == idx;
+	self.selected_idx = idx;
+	self.anchor_idx = idx;
+}
+
+// Selects everything between the anchor and idx.
+fn void Playlist.extend_selection(&self, int idx)
+{
+	if (self.anchor_idx < 0 || self.anchor_idx >= self.count()) self.anchor_idx = idx;
+	int first = math::min(self.anchor_idx, idx);
+	int last  = math::max(self.anchor_idx, idx);
+	foreach (int item_idx, &item : self.items)
+	{
+		item.selected = item_idx >= first && item_idx <= last;
+	}
+	self.selected_idx = idx;
+}
+
+fn void Playlist.toggle_selected(&self, int idx)
+{
+	self.items[idx].selected = !self.items[idx].selected;
+	self.selected_idx = idx;
+	self.anchor_idx = idx;
+}
+
+fn void Playlist.clear_selection(&self)
+{
+	foreach (&item : self.items) item.selected = false;
+	self.selected_idx = -1;
+	self.anchor_idx = -1;
+}
+
+fn int Playlist.selected_count(&self)
+{
+	int selected = 0;
+	foreach (&item : self.items) if (item.selected) selected++;
+	return selected;
+}
+
+fn void Playlist.move_selection(&self, int delta, bool extend)
+{
+	int count = self.view_count();
+	if (count == 0) return;
+
+	int cur_view = self.real_to_view_index(self.selected_idx);
+	if (cur_view < 0) cur_view = self.real_to_view_index(self.current_index());
+	if (cur_view < 0) cur_view = 0;
+
+	int next_real = self.view_to_real_index(math::clamp(cur_view + delta, 0, count - 1));
+
+	if (extend && !self.filter_active)
+	{
+		self.extend_selection(next_real);
+	}
+	else
+	{
+		self.select_single(next_real);
+	}
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Play order
+// ─────────────────────────────────────────────────────────────────────────────
+
+fn void Playlist.rebuild_shuffle_order(&self)
+{
+	int count = self.count();
+	self.shuffle_order.clear();
+	for (int idx = 0; idx < count; idx++) self.shuffle_order.push(idx);
+	for (int idx = count - 1; idx > 0; idx--)
+	{
+		self.shuffle_order.swap(idx, random::next(&self.rng, idx + 1));
+	}
+	self.shuffle_pos = (int)(self.shuffle_order.index_of(self.current_index()) ?? 0);
+}
+
+fn void Playlist.toggle_shuffle(&self)
+{
+	self.shuffle_mode = !self.shuffle_mode;
+	if (self.shuffle_mode) self.rebuild_shuffle_order();
+}
+
+fn int Playlist.shuffle_step(&self, int delta)
+{
+	int count = self.count();
+	if (self.shuffle_order.len() != count) self.rebuild_shuffle_order();
+	self.shuffle_pos = (self.shuffle_pos + delta + count) % count;
+	return self.shuffle_order[self.shuffle_pos];
+}
+
+fn void Playlist.set_current(&self, int idx)
+{
+	self.current_token = self.items[idx].token;
+	self.probe_cursor = (idx + 1) % self.count();
+	self.selected_idx = idx;
+
+	if (self.shuffle_mode)
+	{
+		if (try pos = self.shuffle_order.index_of(idx)) self.shuffle_pos = (int)pos;
+	}
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Metadata
+// ─────────────────────────────────────────────────────────────────────────────
+
+fn void Playlist.set_frames(&self, PlaylistItem* item, long frames)
+{
+	if (item.total_frames == 0) self.unprobed_count--;
+	item.total_frames = frames > 0 ? frames : 1;
+}
+
+fn void Playlist.probe_next(&self, Time deadline) => @pool()
+{
+	int count = self.count();
+	if (count == 0 || self.unprobed_count <= 0) return;
+
+	int inspected = 0;
+
+	while (inspected < count && self.unprobed_count > 0)
+	{
+		if (time::now() >= deadline) break;
+
+		int idx = self.probe_cursor % count;
+		self.probe_cursor = (idx + 1) % count;
+		inspected++;
+
+		PlaylistItem* item = &self.items[idx];
+		if (item.total_frames > 0) continue;
+
+		if (try info = audio_probe_file(tmem, item.path))
 		{
-			state.filter_len--;
+			self.set_frames(item, info.total_frames);
+			if (info.display_name) item.rename(info.display_name);
+			log::info("Probed [%d] '%s' -> '%s' (%d frames)", item.token, item.path, item.name, item.total_frames, category: log::CATEGORY_APPLICATION);
 		}
-		state.filter_text[state.filter_len] = 0;
-		filter_apply();
-	}
-}
-
-fn void ensure_track_visible(int idx)
-{
-	int view_idx = playlist_real_to_view_index(idx);
-	if (view_idx < 0) return;
-
-	GfxSize win_sz = state.win.get_size();
-	UiLayout layout = compute_layout(win_sz);
-	int max_s = layout.max_scroll(playlist_view_count());
-
-	if (view_idx < state.scroll_row)
-	{
-		state.scroll_row = math::clamp(view_idx, 0, max_s);
-	}
-	else if (view_idx >= state.scroll_row + layout.visible_rows)
-	{
-		state.scroll_row = math::clamp(view_idx - layout.visible_rows + 1, 0, max_s);
-	}
-}
-
-fn int playlist_drop_target_index(GfxPoint m, UiLayout* layout)
-{
-	int count = playlist_view_count();
-
-	if (count > 0 && layout.playlist_area.contains_point(m))
-	{
-		int view_idx = layout.track_index_at(m, state.scroll_row, count);
-		int real_idx = playlist_view_to_real_index(view_idx);
-		if (real_idx >= 0) return real_idx;
-		if (state.filter_active)
+		else
 		{
-			return state.filtered_indices[(sz)(count - 1)] + 1;
-		}
-	}
-	return (int)state.playlist.len();
-}
-
-fn void rebuild_shuffle_order()
-{
-	state.shuffle_order.clear();
-	int count = (int)state.playlist.len();
-	if (count == 0)
-	{
-		state.shuffle_pos = 0;
-		return;
-	}
-
-	for (int i = 0; i < count; i++)
-	{
-		state.shuffle_order.push(i);
-	}
-
-	for (int i = count - 1; i > 0; i--)
-	{
-		int j = random::next(&state.rng, i + 1);
-		int tmp = state.shuffle_order[i];
-		state.shuffle_order[i] = state.shuffle_order[j];
-		state.shuffle_order[j] = tmp;
-	}
-
-	state.shuffle_pos = 0;
-	int cur = playlist_get_current_index();
-	if (cur >= 0)
-	{
-		if (try pos = state.shuffle_order.index_of(cur))
-		{
-			state.shuffle_pos = (int)pos;
+			self.set_frames(item, 1);
+			log::warn("Probe failed for [%d] '%s'", item.token, item.path, category: log::CATEGORY_APPLICATION);
 		}
 	}
 }
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Adding, removing and reordering
+// ─────────────────────────────────────────────────────────────────────────────
 
 const String[*] AUDIO_EXTS = {
 	"3ga",  "3gp",  "aac", "ac3",  "aif",  "aifc", "aiff", "alac", "amr",  "ape",
@@ -276,374 +382,116 @@ const String[*] AUDIO_EXTS = {
 	"wmv",  "wv"
 };
 
-fn bool is_supported_audio_extension(String path) => @pool()
-{
-	String? ext = ((Path)path).extension();
-	if (catch ext) return false;
-	if (ext.len == 0 || ext.len > 8) return false;
-
-	String lower_ext = ext.to_lower_tcopy();
-	var $code = "switch (lower_ext) {";
-	$foreach $e : AUDIO_EXTS:
-		$code = $code +++ " case \"" +++ $e +++ "\":";
-	$endforeach
-	$code = $code +++ " return true; default: return false; }";
-	$expand($code);
-}
-
-fn void probe_next_track_metadata(Time deadline) => @pool()
-{
-	int count = (int)state.playlist.len();
-	if (count == 0 || state.unprobed_count <= 0) return;
-
-	int inspected = 0;
-
-	while (inspected < count && state.unprobed_count > 0)
-	{
-		if (time::now() >= deadline) break;
-
-		int idx = state.probe_cursor % count;
-		state.probe_cursor = (idx + 1) % count;
-		inspected++;
-
-		if (state.playlist[idx].total_frames > 0) continue;
-
-		AudioProbeInfo? info = audio_probe_file(state.playlist[idx].path);
-		if (try inf = info)
-		{
-			set_playlist_item_frames(&state.playlist[idx], inf.total_frames);
-			if (inf.display_name[0] != 0)
-			{
-				state.playlist[idx].name = inf.display_name;
-			}
-			log::info("Probed [%d] '%s' -> '%s' (%d frames)", state.playlist[idx].token, state.playlist[idx].path, state.playlist[idx].name_view(), state.playlist[idx].total_frames, category: log::CATEGORY_APPLICATION);
-		}
-		else
-		{
-			set_playlist_item_frames(&state.playlist[idx], 1);
-			log::warn("Probe failed for [%d] '%s'", state.playlist[idx].token, state.playlist[idx].path, category: log::CATEGORY_APPLICATION);
-		}
-		state.unprobed_count--;
-	}
-}
-
-fn bool add_folder_to_playlist(String folder_path, int* insert_idx)
-{
-	Path? norm_opt = path::tnew(folder_path);
-	if (catch norm_opt) return false;
-
-	PathList? list_opt = path::ls(tmem, norm_opt, no_dirs: true, recursive: true, relative: false);
-	if (catch list_opt) return false;
-
-	bool added_any = false;
-	foreach (f : list_opt)
-	{
-		if (add_file_to_playlist((String)f, *insert_idx))
-		{
-			(*insert_idx)++;
-			added_any = true;
-		}
-	}
-	return added_any;
-}
-
-fn bool add_path_to_playlist(String path, int* insert_idx)
+fn void Playlist.add_path(&self, String path, int* insert_idx) => @pool()
 {
 	log::debug("add_path: '%s'", path, category: log::CATEGORY_APPLICATION);
-	if (path::is_dir((Path)path))
+	if (!file::is_dir(path))
 	{
-		return add_folder_to_playlist(path, insert_idx);
+		if (self.add_file(path, *insert_idx)) (*insert_idx)++;
+		return;
 	}
-	if (add_file_to_playlist(path, *insert_idx))
+
+	PathList? files = path::ls(tmem, path::tnew(path), no_dirs: true, recursive: true, relative: false);
+	if (catch files) return;
+	foreach (file : files)
 	{
-		(*insert_idx)++;
-		return true;
+		if (self.add_file(file, *insert_idx)) (*insert_idx)++;
 	}
-	return false;
 }
 
-fn bool add_file_to_playlist(String raw_path, int insert_idx) => @pool()
+fn bool Playlist.add_file(&self, String path, int insert_idx) => @pool()
 {
-	String path = url::tdecode(raw_path, PATH) ?? raw_path;
+	if (!has_any_extension(path, &AUDIO_EXTS)) return false;
 
-	if (!is_supported_audio_extension(path)) return false;
+	String? basename = path.file_tbasename();
+	if (catch basename) return false;
 
-	String? name_view = path.file_tbasename();
-	if (catch name_view) return false;
+	if (self.next_token == 0) self.next_token = 1;
 
-	if (state.next_token == 0) state.next_token = 1;
+	PlaylistItem item = {
+		.token = self.next_token++,
+		.path = path.copy(mem),
+		.name = copy_valid_utf8(mem, basename)
+	};
 
-	PlaylistItem item;
-	item.token = state.next_token++;
-	item.path = path.copy(mem);
-	item.total_frames = 0;
-	item.dur_str = "--:--\0\0";
-	item.selected = false;
+	int pos = math::clamp(insert_idx, 0, self.count());
+	self.items.insert_at(pos, item);
+	self.unprobed_count++;
+	log::info("Added item: '%s' (token: %d, index: %d)", item.name, item.token, pos, category: log::CATEGORY_APPLICATION);
 
-	sz copy_len = math::min(name_view.len, MAX_TRACK_NAME_BYTES - 1);
-	item.name[:copy_len] = name_view[:copy_len];
-
-	sz pos = math::clamp(insert_idx, 0, (int)state.playlist.len());
-	state.playlist.insert_at(pos, item);
-	state.unprobed_count++;
-	log::info("Added item: '%s' (token: %d, index: %d)", item.name_view(), item.token, (int)pos, category: log::CATEGORY_APPLICATION);
-
-	if (state.probe_cursor > (int)pos)
-	{
-		state.probe_cursor = (int)pos;
-	}
-
-	if (state.shuffle_mode)
-	{
-		rebuild_shuffle_order();
-	}
+	self.probe_cursor = math::min(self.probe_cursor, pos);
+	if (self.shuffle_mode) self.rebuild_shuffle_order();
 	return true;
 }
 
-fn bool play_track_index(int idx)
+fn void Playlist.remove_at(&self, int idx)
 {
-	if (idx < 0 || idx >= state.playlist.len()) return false;
-
-	PlaylistItem item = state.playlist[idx];
-	if (!state.audio.play_file(item.token, item.path)) return false;
-
-	if (state.playlist[idx].total_frames == 0)
-	{
-		state.unprobed_count--;
-		if (try inf = audio_probe_file(state.playlist[idx].path))
-		{
-			if (inf.display_name[0] != 0) state.playlist[idx].name = inf.display_name;
-		}
-	}
-	set_playlist_item_frames(&state.playlist[idx], state.audio.track_frames);
-
-	state.probe_cursor = (idx + 1) % (int)state.playlist.len();
-	state.selected_track_idx = idx;
-
-	if (state.shuffle_mode)
-	{
-		if (try pos = state.shuffle_order.index_of(idx))
-		{
-			state.shuffle_pos = (int)pos;
-		}
-	}
-	ensure_track_visible(idx);
-	tray::update_tooltip("c3aud", state.playlist[idx].name_view());
-	return true;
+	if (idx < 0 || idx >= self.count()) return;
+	self.release_item(&self.items[idx]);
+	self.items.remove_at(idx);
+	self.sync_after_removal();
 }
 
-fn void play_next_track()
+<* Removes the marked tracks, or the focused one if none is marked. *>
+fn void Playlist.remove_selected(&self)
 {
-	int count = (int)state.playlist.len();
-	if (count == 0) return;
-
-	int start_idx = playlist_get_current_index();
-	if (start_idx < 0) start_idx = state.selected_track_idx;
-
-	for (int attempts = 1; attempts <= count; attempts++)
+	if (self.selected_count() == 0)
 	{
-		int target_idx;
-		if (state.shuffle_mode)
-		{
-			if (state.shuffle_order.len() != (sz)count)
-			{
-				rebuild_shuffle_order();
-			}
-			state.shuffle_pos = (state.shuffle_pos + 1) % count;
-			target_idx = state.shuffle_order[state.shuffle_pos];
-		}
-		else
-		{
-			target_idx = (start_idx + attempts) % count;
-		}
-
-		if (play_track_index(target_idx)) return;
+		self.remove_at(self.selected_idx);
+		return;
 	}
 
-	state.audio.unload();
+	foreach (&item : self.items) if (item.selected) self.release_item(item);
+	self.items.remove_if(fn bool (PlaylistItem* item) => item.selected);
+	self.sync_after_removal();
 }
 
-fn void playlist_select_single(int idx)
+fn void Playlist.release_item(&self, PlaylistItem* item)
 {
-	int count = (int)state.playlist.len();
-	if (count == 0) return;
-	idx = math::clamp(idx, 0, count - 1);
-
-	for (int i = 0; i < count; i++)
-	{
-		state.playlist[i].selected = (i == idx);
-	}
-	state.selected_track_idx = idx;
-	state.selection_anchor_idx = idx;
-	ensure_track_visible(idx);
+	if (item.total_frames == 0) self.unprobed_count--;
+	if (item.token == self.current_token) self.current_token = 0;
+	item.free();
 }
 
-fn void playlist_move_selection(int delta, bool shift)
+fn void Playlist.sync_after_removal(&self)
 {
-	int count = playlist_view_count();
-	if (count == 0) return;
-
-	int cur_view = playlist_real_to_view_index(state.selected_track_idx);
-	if (cur_view < 0) cur_view = playlist_real_to_view_index(playlist_get_current_index());
-	if (cur_view < 0) cur_view = 0;
-
-	int next_view = math::clamp(cur_view + delta, 0, count - 1);
-	int next_real = playlist_view_to_real_index(next_view);
-	if (next_real < 0) return;
-
-	if (shift && !state.filter_active)
+	int remaining = self.count();
+	if (remaining == 0)
 	{
-		if (state.selection_anchor_idx < 0 || state.selection_anchor_idx >= (int)state.playlist.len())
-		{
-			state.selection_anchor_idx = next_real;
-		}
-		int start_sel = math::min(state.selection_anchor_idx, next_real);
-		int end_sel   = math::max(state.selection_anchor_idx, next_real);
-		for (int i = 0; i < (int)state.playlist.len(); i++)
-		{
-			state.playlist[i].selected = (i >= start_sel && i <= end_sel);
-		}
-		state.selected_track_idx = next_real;
-		ensure_track_visible(next_real);
+		self.selected_idx = -1;
 	}
 	else
 	{
-		playlist_select_single(next_real);
+		int cur = self.current_index();
+		self.selected_idx = (cur >= 0) ? cur : math::clamp(self.selected_idx, 0, remaining - 1);
+		self.probe_cursor = math::clamp(self.probe_cursor, 0, remaining);
 	}
+	self.anchor_idx = self.selected_idx;
+	if (self.shuffle_mode) self.rebuild_shuffle_order();
+	if (self.filter_active) self.apply_filter();
 }
 
-fn void play_selected_or_first()
+fn void Playlist.reorder_selected(&self, int target_idx) => @pool()
 {
-	int count = playlist_view_count();
-	if (count == 0) return;
-
-	if (state.selected_track_idx >= 0)
-	{
-		play_track_index(state.selected_track_idx);
-		return;
-	}
-
-	int first_real = playlist_view_to_real_index(0);
-	if (first_real >= 0)
-	{
-		play_track_index(first_real);
-	}
-}
-
-fn void play_prev_track()
-{
-	int count = (int)state.playlist.len();
-	if (count == 0) return;
-
-	if (state.audio.is_track_loaded && state.audio.track_cursor > PREV_TRACK_REWIND_THRESHOLD_FRAMES)
-	{
-		state.audio.seek_absolute(0);
-		return;
-	}
-
-	if (state.shuffle_mode)
-	{
-		if (state.shuffle_order.len() != (sz)count)
-		{
-			rebuild_shuffle_order();
-		}
-		state.shuffle_pos = (state.shuffle_pos - 1 + count) % count;
-		play_track_index(state.shuffle_order[state.shuffle_pos]);
-		return;
-	}
-
-	int cur = playlist_get_current_index();
-	int prev_idx = cur <= 0 ? count - 1 : cur - 1;
-	play_track_index(prev_idx);
-}
-
-fn void playlist_post_mutation_sync()
-{
-	int remaining = (int)state.playlist.len();
-	if (remaining == 0)
-	{
-		state.audio.unload();
-		state.selected_track_idx = -1;
-		state.selection_anchor_idx = -1;
-		state.scroll_row = 0;
-		if (state.shuffle_mode) rebuild_shuffle_order();
-		if (state.filter_active) filter_apply();
-		return;
-	}
-
-	int cur = playlist_get_current_index();
-	state.selected_track_idx = (cur >= 0) ? cur : math::clamp(state.selected_track_idx, 0, remaining - 1);
-	state.selection_anchor_idx = state.selected_track_idx;
-	state.probe_cursor = math::clamp(state.probe_cursor, 0, remaining);
-
-	GfxSize win_sz = state.win.get_size();
-	UiLayout layout = compute_layout(win_sz);
-	state.scroll_row = math::clamp(state.scroll_row, 0, layout.max_scroll(remaining));
-	if (state.shuffle_mode) rebuild_shuffle_order();
-	if (state.filter_active) filter_apply();
-}
-
-fn void remove_track(int idx)
-{
-	if (idx < 0 || idx >= state.playlist.len()) return;
-	state.playlist[idx].destroy();
-	state.playlist.remove_at((sz)idx);
-	playlist_post_mutation_sync();
-}
-
-fn void remove_selected_tracks()
-{
-	int count = (int)state.playlist.len();
-	if (count == 0) return;
-
-	if (!array::@any(state.playlist.array_view(), fn bool (PlaylistItem item, sz i) => item.selected))
-	{
-		if (state.selected_track_idx >= 0 && state.selected_track_idx < count)
-		{
-			remove_track(state.selected_track_idx);
-		}
-		return;
-	}
-
-	state.playlist.remove_if(fn bool (PlaylistItem* item) {
-		if (!item.selected) return false;
-		item.destroy();
-		return true;
-	});
-
-	playlist_post_mutation_sync();
-}
-
-fn void reorder_selected_tracks(int target_idx) => @pool()
-{
-	int count = (int)state.playlist.len();
+	int count = self.count();
 	if (count == 0) return;
 	target_idx = math::clamp(target_idx, 0, count);
 
-	int count_before = 0;
-	for (int i = 0; i < target_idx; i++)
-	{
-		if (state.playlist[i].selected) count_before++;
-	}
-	int insert_pos = target_idx - count_before;
-
 	List{PlaylistItem} moving;
 	moving.init(tmem);
-	for (int i = 0; i < count; i++)
+	int insert_pos = target_idx;
+	foreach (int idx, &item : self.items)
 	{
-		if (state.playlist[i].selected) moving.push(state.playlist[i]);
+		if (!item.selected) continue;
+		moving.push(*item);
+		if (idx < target_idx) insert_pos--;
 	}
 	if (moving.len() == 0) return;
 
-	state.playlist.remove_if(fn bool (PlaylistItem* item) => item.selected);
+	self.items.remove_if(fn bool (PlaylistItem* item) => item.selected);
+	foreach (offset, item : moving) self.items.insert_at(offset + insert_pos, item);
 
-	insert_pos = math::clamp(insert_pos, 0, (int)state.playlist.len());
-	for (sz i = 0; i < moving.len(); i++)
-	{
-		state.playlist.insert_at((sz)(insert_pos + (int)i), moving[i]);
-	}
-
-	state.selected_track_idx = insert_pos;
-	state.selection_anchor_idx = insert_pos;
-	if (state.shuffle_mode) rebuild_shuffle_order();
+	self.selected_idx = insert_pos;
+	self.anchor_idx = insert_pos;
+	if (self.shuffle_mode) self.rebuild_shuffle_order();
 }

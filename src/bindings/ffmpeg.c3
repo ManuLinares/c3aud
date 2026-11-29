@@ -66,8 +66,8 @@ struct AVBufferRef
 struct AVDictionary { void* _unused; }
 struct AVDictionaryEntry
 {
-	char* key;
-	char* value;
+	ZString key;
+	ZString value;
 }
 
 const int AV_DICT_MATCH_CASE    = 1;
@@ -328,6 +328,7 @@ extern fn void av_packet_unref(AVPacket* pkt) @cname("av_packet_unref");
 
 // ─────────────────────────────────────────────────────────────────────────────
 module avformat @link("avformat");
+import std::time;
 import avutil, avcodec;
 
 struct AVStream
@@ -363,7 +364,7 @@ struct AVFormatContext
 	void* chapters;
 	char* url;
 	long start_time;
-	long duration;
+	Duration duration;
 	long bit_rate;
 	uint packet_size;
 	int max_delay;
