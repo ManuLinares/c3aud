@@ -316,7 +316,7 @@ fn void run_frame() @feat(!EMSCRIPTEN & !WASM) => @pool()
 
 			if (time::now() < deadline)
 			{
-				state.playlist.probe_next(deadline);
+				probe_tracks(deadline);
 				if (needs_background_work && state.playlist.unprobed_count == 0) on_repaint(state.win, state.win.bounds);
 			}
 
@@ -333,7 +333,7 @@ fn void run_frame() @feat(!EMSCRIPTEN & !WASM) => @pool()
 
 			dispatch_pending_events();
 
-			state.playlist.probe_next(deadline);
+			probe_tracks(deadline);
 
 			if (try ev = gfx::wait(BG_PROBE_INTERVAL))
 			{
@@ -365,7 +365,7 @@ fn void step_web() => @pool()
 		dispatch_event(&ev);
 	}
 	pump_audio(null);
-	state.playlist.probe_next(time::now() + time::MS * 8);
+	probe_tracks(time::now() + time::MS * 8);
 	UiLayout layout = compute_layout(state.win.get_size());
 	handle_drag(state.win.get_mouse(), &layout);
 	on_repaint(state.win, state.win.bounds);
@@ -463,7 +463,7 @@ fn void? init_app()
 	$endif
 	state.win = gfx::create_window(WINDOW_TITLE, wa.x, wa.y, WINDOW_WIDTH, wa.height, wflags)!;
 	state.win.set_min_size({ WINDOW_MIN_WIDTH, WINDOW_MIN_HEIGHT });
-	// With vsync, swapping blocks while the window is occluded and the next track never starts.
+	// Vsync blocks while the window is occluded.
 	state.win.set_opengl_swap_interval(0);
 	state.win.set_repaint_callback(&on_repaint);
 	init_app_icon();
@@ -481,6 +481,10 @@ fn void? init_app()
 	config.sample_rate       = AUDIO_SAMPLE_RATE;
 	config.data_callback     = &audio_callback;
 	config.p_user_data       = &state.audio;
+	$if $feat(EMSCRIPTEN | WASM):
+		// 170 ms; audio drops if the page is busy for longer.
+		config.period_size_in_frames = 8192;
+	$endif
 
 	state.device = mem::new(MaDevice);
 	if (ma::device_init(null, &config, state.device) != MA_SUCCESS) return AUDIO_DEVICE_FAILED~;

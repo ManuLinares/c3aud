@@ -12,7 +12,7 @@ struct PlaylistItem
 	bool selected;
 }
 
-<* Replaces invalid bytes with U+FFFD. D-Bus aborts the app on invalid UTF-8. *>
+<* D-Bus aborts the app on invalid UTF-8. *>
 fn String copy_valid_utf8(Allocator allocator, String s) => @pool()
 {
 	DString out;
@@ -45,7 +45,6 @@ fn void PlaylistItem.free(&self)
 	mem::free(self.name);
 }
 
-// Temp allocated.
 fn String PlaylistItem.duration_text(&self)
 {
 	if (self.total_frames <= 1) return "--:--";
@@ -53,7 +52,6 @@ fn String PlaylistItem.duration_text(&self)
 	return string::tformat("%02d:%02d", dur_s / 60, dur_s % 60);
 }
 
-<* Tracks, selection, filter and play order. Knows nothing about audio or UI. *>
 struct Playlist
 {
 	List{PlaylistItem} items;
@@ -142,7 +140,6 @@ fn char fold_char(Char32 cp)
 	}
 }
 
-// Temp allocated.
 fn String fold_string(String in)
 {
 	char[] out = mem::talloc_array(char, in.len);
@@ -187,7 +184,6 @@ fn void Playlist.clear_filter(&self)
 	self.filtered_indices.clear();
 }
 
-<* @return "False if the filter did not change" *>
 fn bool Playlist.append_filter(&self, Char32 cp)
 {
 	sz len = self.filter_text.len();
@@ -202,7 +198,6 @@ fn bool Playlist.append_filter(&self, Char32 cp)
 	return true;
 }
 
-<* @return "False if the filter did not change" *>
 fn bool Playlist.backspace_filter(&self)
 {
 	sz len = self.filter_text.len();
@@ -230,7 +225,6 @@ fn void Playlist.select_single(&self, int idx)
 	self.anchor_idx = idx;
 }
 
-// Selects everything between the anchor and idx.
 fn void Playlist.extend_selection(&self, int idx)
 {
 	if (self.anchor_idx < 0 || self.anchor_idx >= self.count()) self.anchor_idx = idx;
@@ -432,7 +426,6 @@ fn void Playlist.remove_at(&self, int idx)
 	self.sync_after_removal();
 }
 
-<* Removes the marked tracks, or the focused one if none is marked. *>
 fn void Playlist.remove_selected(&self)
 {
 	if (self.selected_count() == 0)

@@ -6,7 +6,7 @@
 	"c-include-dirs": [ "csource/include/" ],
 	// "cflags": "-D MINIAUDIO_IMPLEMENTATION",
 	// -D MA_ENABLE_ONLY_SPECIFIC_BACKENDS -D MA_ENABLE_NULL -D MA_ENABLE_PIPEWIRE 
-	"cflags": "  -D MA_NO_DECODING -D MA_NO_RESOURCE_MANAGER -D MA_NO_NODE_GRAPH -D MA_NO_GENERATION",
+	"cflags": "-O3 -g0 -D MA_NO_DECODING -D MA_NO_RESOURCE_MANAGER -D MA_NO_NODE_GRAPH -D MA_NO_GENERATION",
 	"build-dir": "build",
 	"output": "build",
 	"script-dir": ".",
@@ -76,11 +76,12 @@
 				"deps/ffmpeg-web/lib"
 			],
 			"link-args": [
+				"-O3",
+				"-g0",
 				"-sALLOW_MEMORY_GROWTH=1",
 				"-sMIN_WEBGL_VERSION=2",
 				"-sMAX_WEBGL_VERSION=2",
 				"-sSTACK_SIZE=2097152",
-				"--profiling-funcs",
 				"--shell-file resources/minshell.html"
 			]
 		},
@@ -97,6 +98,5 @@
 			"exec": [ "./scripts/build_ffmpeg.sh web" ]
 		}
 	},
-	"cpu": "generic",
 	"opt": "O0"
 }

@@ -1,8 +1,6 @@
 module c3aud;
 import std, tray;
 
-// Connects the playlist to audio playback and the view.
-
 fn bool play_track_index(int idx)
 {
 	Playlist* playlist = &state.playlist;
@@ -24,6 +22,17 @@ fn bool play_track_index(int idx)
 	ensure_track_visible(idx);
 	tray::update_tooltip(tray::APP_NAME, item.name);
 	return true;
+}
+
+fn void probe_tracks(Time deadline)
+{
+	// A slow file would break double clicks.
+	if (time::now().to_seconds() - state.last_click_time < DOUBLE_CLICK_TIMEOUT_SEC) return;
+	$if $feat(EMSCRIPTEN | WASM):
+		// Reading a file blocks the audio.
+		if (state.audio.is_playing) return;
+	$endif
+	state.playlist.probe_next(deadline);
 }
 
 fn void stop_playback()
@@ -94,7 +103,6 @@ fn void toggle_playback()
 	if (target_idx < state.playlist.count()) play_track_index(target_idx);
 }
 
-<* Moves on once the track has finished playing. Main thread only. *>
 fn void handle_track_end()
 {
 	if (!state.audio.track_eof) return;

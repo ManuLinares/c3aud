@@ -39,6 +39,7 @@ const double SAMPLES_PER_MS     = AUDIO_SAMPLE_RATE / (double)time::MS;
 const long PREV_TRACK_REWIND_THRESHOLD_FRAMES = 3 * AUDIO_SAMPLE_RATE;
 
 const uint SCOPE_SIZE  = 1024;
+const uint SCOPE_HISTORY = 32768;
 const int AVSEEK_FLAG_BACKWARD = 1;
 
 interface AudioDecoder
@@ -188,7 +189,6 @@ fn void MidiDecoder.close(&self) @dynamic
 	mem::free(self);
 }
 
-<* Dispatches every message up to the current frame. *>
 fn void MidiDecoder.advance_messages(&self, bool play_notes)
 {
 	uint cur_ms = (uint)(self.current_frame / SAMPLES_PER_MS);
@@ -516,8 +516,10 @@ struct AudioEngine
 	bool decoder_eof;
 	bool track_eof;
 
-	float[SCOPE_SIZE] scope_buffer;
+	float[SCOPE_HISTORY] scope_buffer;
 	uint scope_write_idx;
+	uint scope_block;
+	Time scope_block_time;
 }
 
 <* Drops the buffered audio and continues from `frame`. Requires `stream_lock`. *>
@@ -628,15 +630,24 @@ fn void AudioEngine.seek_relative(&self, float seconds)
 	self.seek_absolute(math::max(target, 0L));
 }
 
-<* Records the mono mix of the output for the oscilloscope. *>
 fn void AudioEngine.capture_scope(&self, float* out, uint frame_count)
 {
 	for (uint frame = 0; frame < frame_count; frame++)
 	{
 		float left = out[frame * AUDIO_CHANNELS];
 		float right = out[frame * AUDIO_CHANNELS + 1];
-		self.scope_buffer[self.scope_write_idx++ % SCOPE_SIZE] = (left + right) * 0.5f;
+		self.scope_buffer[self.scope_write_idx++ % SCOPE_HISTORY] = (left + right) * 0.5f;
 	}
+	self.scope_block = frame_count;
+	self.scope_block_time = time::now();
+}
+
+<* Follows the playback position inside the last block. *>
+fn uint AudioEngine.scope_start(&self)
+{
+	double played = (time::now() - self.scope_block_time).to_sec() * AUDIO_SAMPLE_RATE;
+	uint pending = self.scope_block - (uint)math::clamp(played, 0.0, (double)self.scope_block);
+	return self.scope_write_idx - pending - SCOPE_SIZE;
 }
 
 fn void audio_callback(MaDevice* p_device, void* p_output, void* p_input @unused, uint frame_count)

@@ -30,8 +30,15 @@ jobs:
       - uses: actions/checkout@v7
 
       - uses: ManuLinares/setup-c3@main
+        id: setup-c3
         with:
           version: nightly
+
+      - name: Use the stdlib from the gfx_fixes branch
+        run: |
+          git clone --depth 1 --branch gfx_fixes https://github.com/ManuLinares/c3c "$RUNNER_TEMP/c3c"
+          rm -r "${{ steps.setup-c3.outputs.c3c-path }}/lib/std"
+          cp -r "$RUNNER_TEMP/c3c/lib/std" "${{ steps.setup-c3.outputs.c3c-path }}/lib/std"
 
       - uses: mymindstorm/setup-emsdk@v16
         with:

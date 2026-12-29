@@ -194,14 +194,12 @@ fn UiControl control_at(GfxPoint m, UiLayout* layout)
 
 fn int UiLayout.max_scroll(&self, int count) => math::max(0, count - self.visible_rows);
 
-// Position of x along the rect, 0 to 1.
 fn float rect_frac(IntRect r, int x)
 {
 	if (r.width <= 0) return 0.0f;
 	return math::clamp((float)(x - r.x) / r.width, 0.0f, 1.0f);
 }
 
-// Left part of the rect covering frac of its width.
 fn IntRect rect_fill(IntRect r, float frac) => { r.x, r.y, (int)(math::clamp(frac, 0.0f, 1.0f) * r.width), r.height };
 
 fn int UiLayout.thumb_height(&self, int count)
@@ -311,7 +309,6 @@ struct StatusLine
 	int title_max_w;
 }
 
-// Strings are temp allocated.
 fn StatusLine status_line(UiLayout* layout, PlaylistItem* item)
 {
 	const int TITLE_GAP = 16;
@@ -464,10 +461,10 @@ fn void draw_oscilloscope(UiLayout* layout)
 	draw_lines(axis[..], WAVE_AXIS, GL_LINES);
 
 	Vec2[SCOPE_SIZE] pts;
-	uint start_idx = state.audio.scope_write_idx;
+	uint start_idx = state.audio.scope_start();
 	foreach (uint i, &pt : pts)
 	{
-		float sample = state.audio.scope_buffer[(start_idx + i) % SCOPE_SIZE];
+		float sample = state.audio.scope_buffer[(start_idx + i) % SCOPE_HISTORY];
 		float px = wave.x + (float)i / (SCOPE_SIZE - 1) * wave.width;
 		float py = center_y - math::clamp(sample, -1.0f, 1.0f) * amplitude;
 		*pt = to_ndc(win_sz, px, py);
