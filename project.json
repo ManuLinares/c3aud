@@ -79,8 +79,6 @@
 				"-O3",
 				"-g0",
 				"-sALLOW_MEMORY_GROWTH=1",
-				"-sMIN_WEBGL_VERSION=2",
-				"-sMAX_WEBGL_VERSION=2",
 				"-sSTACK_SIZE=2097152",
 				"--shell-file resources/minshell.html"
 			]

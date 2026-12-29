@@ -1,15 +1,6 @@
 module c3aud;
 import std;
 
-struct TextVertex
-{
-	Vec2 pos;
-	Vec2 uv;
-	char[4] color;
-}
-
-fn char[4] pack_color(Vec4 c) => (char[<4>])(c.clamp({ 0, 0, 0, 0 }, { 1, 1, 1, 1 }) * 255.0f + 0.5f);
-
 enum TextStyle : (int size, Vec4 color)
 {
 	BODY          { 14, { 0.85f, 0.85f, 0.85f, 1.0f } },
@@ -29,138 +20,33 @@ enum TextStyle : (int size, Vec4 color)
 const int GLYPH_W       = 5;
 const int GLYPH_H       = 8;
 const int GLYPH_ADVANCE = 6;
-const int GLYPH_CELL    = 8;
-const int GLYPH_FIRST   = 32;
-const int GLYPH_LAST    = 255;
-
-const int FONT_ATLAS_COLS = 16;
-const int FONT_ATLAS_SIZE = FONT_ATLAS_COLS * GLYPH_CELL;
-
-const float FONT_TEXEL = 1.0f / FONT_ATLAS_SIZE;
-const float GLYPH_UV_W = GLYPH_W * FONT_TEXEL;
-const float GLYPH_UV_H = GLYPH_H * FONT_TEXEL;
 
 fn int TextStyle.scale(self) => math::max(1, self.size / GLYPH_H);
 fn int text_width(String text, TextStyle style = BODY) => (int)text.utf8_codepoints() * GLYPH_ADVANCE * style.scale();
 
 // Text wider than max_w fades out at the limit; 0 means no limit.
-fn void draw_text(GfxSize win_sz, String text, int x, int y, TextStyle style, int max_w = 0)
+fn void draw_text(String text, int x, int y, TextStyle style, int max_w = 0)
 {
-	const int LINE_H = 10;
-	const int FADE_W = 40;
+	if (!text) return;
 
-	if (!text || win_sz.x <= 0 || win_sz.y <= 0) return;
-
-	float scale   = style.scale();
-	float advance = GLYPH_ADVANCE * scale;
-	float glyph_w = GLYPH_W * scale;
-	float cur_x   = x;
-	float cur_y   = y;
-
-	float inv_w = 2.0f / win_sz.x;
-	float inv_h = 2.0f / win_sz.y;
-	float gw = glyph_w * inv_w;
-	float gh = GLYPH_H * scale * inv_h;
-
-	float limit_x      = max_w > 0 ? cur_x + max_w : 0.0f;
-	float fade_start_x = limit_x - FADE_W;
-
-	char[4] base_col = pack_color(style.color);
-
-	sz needed = text.len * 6;
-	TextVertex[] tmp = mem::talloc_array(TextVertex, needed);
-	TextVertex* v = &tmp[0];
+	char[] glyphs = mem::temp_array(char, text.len);
 	sz count = 0;
-
 	StringIterator it = text.iterator();
-	while (try cp = it.next())
-	{
-		if (cp == '\n')
-		{
-			cur_x = x;
-			cur_y += LINE_H * scale;
-			continue;
-		}
+	while (try cp = it.next()) glyphs[count++] = cp <= char::max ? (char)cp : ' ';
 
-		if (max_w > 0 && cur_x >= limit_x) break;
-
-		if (cp < GLYPH_FIRST || cp > GLYPH_LAST)
-		{
-			cur_x += advance;
-			continue;
-		}
-
-		char[4] col_left = base_col;
-		char[4] col_right = base_col;
-
-		if (max_w > 0 && (cur_x + glyph_w) > fade_start_x)
-		{
-			float al = math::clamp((limit_x - cur_x) / FADE_W, 0.0f, 1.0f);
-			float ar = math::clamp((limit_x - (cur_x + glyph_w)) / FADE_W, 0.0f, 1.0f);
-
-			Vec4 cl = style.color;
-			cl.a *= al;
-			col_left = pack_color(cl);
-
-			Vec4 cr = style.color;
-			cr.a *= ar;
-			col_right = pack_color(cr);
-		}
-
-		uint idx = cp;
-		uint gx  = (idx % FONT_ATLAS_COLS) * GLYPH_CELL;
-		uint gy  = (idx / FONT_ATLAS_COLS) * GLYPH_CELL;
-
-		float u0 = gx * FONT_TEXEL;
-		float v0 = gy * FONT_TEXEL;
-		float u1 = u0 + GLYPH_UV_W;
-		float v1 = v0 + GLYPH_UV_H;
-
-		float x0 = cur_x * inv_w - 1.0f;
-		float y0 = 1.0f - cur_y * inv_h;
-		float x1 = x0 + gw;
-		float y1 = y0 - gh;
-
-		v[count + 0] = { { x0, y0 }, { u0, v0 }, col_left };
-		v[count + 1] = { { x0, y1 }, { u0, v1 }, col_left };
-		v[count + 2] = { { x1, y0 }, { u1, v0 }, col_right };
-		v[count + 3] = { { x1, y0 }, { u1, v0 }, col_right };
-		v[count + 4] = { { x0, y1 }, { u0, v1 }, col_left };
-		v[count + 5] = { { x1, y1 }, { u1, v1 }, col_right };
-		count += 6;
-
-		cur_x += advance;
-	}
-
-	state.renderer.text_verts.push_all(tmp[:count]);
+	int scale = style.scale();
+	int width = (int)count * GLYPH_ADVANCE * scale;
+	state.renderer.cmds.push({
+		.kind = TEXT,
+		.rect = { x, y, max_w > 0 ? math::min(width, max_w) : width, GLYPH_H * scale },
+		.color = to_pixel(style.color),
+		.scale = scale,
+		.max_w = max_w,
+		.glyphs = glyphs[:count]
+	});
 }
 
-fn void flush_text()
-{
-	draw_textured(state.renderer.font_tex, state.renderer.text_verts.array_view());
-	state.renderer.text_verts.clear();
-}
-
-fn void draw_textured(uint texture, TextVertex[] verts)
-{
-	if (!verts) return;
-
-	gl_enable(GL_BLEND);
-	gl_blend_func(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
-
-	gl_use_program(state.renderer.text_shader);
-
-	gl_active_texture(GL_TEXTURE0);
-	gl_bind_texture(GL_TEXTURE_2D, texture);
-
-	gl_bind_vertex_array(state.renderer.text_vao);
-	gl_bind_buffer(GL_ARRAY_BUFFER, state.renderer.text_vbo);
-	gl_buffer_data(GL_ARRAY_BUFFER, verts.len * TextVertex::size, verts.ptr, GL_DYNAMIC_DRAW);
-	gl_draw_arrays(GL_TRIANGLES, 0, verts.len);
-	gl_bind_vertex_array(0);
-
-	gl_disable(GL_BLEND);
-}
+fn bool glyph_pixel(ulong glyph, int x, int y) => x < GLYPH_W && (glyph >> (GLYPH_W * GLYPH_H - 1 - (y * GLYPH_W + x))) & 1 != 0;
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Embedded Font Glyphs
@@ -267,42 +153,5 @@ enum FontGlyph : (char ch, ulong bitmap)
 
 fn void init_font()
 {
-	char[] atlas = mem::new_array(char, FONT_ATLAS_SIZE * FONT_ATLAS_SIZE * RGBA_BYTES);
-	defer free(atlas);
-
-	foreach (g : FontGlyph::values)
-	{
-		int i = g.ch;
-		ulong bits = g.bitmap;
-		int gx = (i % FONT_ATLAS_COLS) * GLYPH_CELL;
-		int gy = (i / FONT_ATLAS_COLS) * GLYPH_CELL;
-		for (int r = 0; r < GLYPH_H; r++)
-		{
-			for (int c = 0; c < GLYPH_W; c++)
-			{
-				if (((bits >> (GLYPH_W * GLYPH_H - 1 - (r * GLYPH_W + c))) & 1) != 0)
-				{
-					int p = ((gy + r) * FONT_ATLAS_SIZE + (gx + c)) * RGBA_BYTES;
-					atlas[p..p + 3] = 255;
-				}
-			}
-		}
-	}
-
-	state.renderer.font_tex = create_texture(atlas, FONT_ATLAS_SIZE, FONT_ATLAS_SIZE, GL_NEAREST);
-	state.renderer.text_shader = create_shader_prog(TEXT_VS, TEXT_FS);
-
-	gl_gen_vertex_arrays(1, &state.renderer.text_vao);
-	gl_gen_buffers(1, &state.renderer.text_vbo);
-	gl_bind_vertex_array(state.renderer.text_vao);
-	gl_bind_buffer(GL_ARRAY_BUFFER, state.renderer.text_vbo);
-	gl_enable_vertex_attrib_array(0);
-	gl_vertex_attrib_pointer(0, 2, GL_FLOAT, GL_FALSE, TextVertex::size, null);
-	gl_enable_vertex_attrib_array(1);
-	gl_vertex_attrib_pointer(1, 2, GL_FLOAT, GL_FALSE, TextVertex::size, (void*)(2 * float::size));
-	gl_enable_vertex_attrib_array(2);
-	gl_vertex_attrib_pointer(2, 4, GL_UNSIGNED_BYTE, GL_TRUE, TextVertex::size, (void*)(4 * float::size));
-	gl_bind_vertex_array(0);
-
-	state.renderer.text_verts.init(mem, 8192);
+	foreach (g : FontGlyph::values) state.renderer.font[g.ch] = g.bitmap;
 }

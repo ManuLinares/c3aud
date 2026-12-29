@@ -74,24 +74,24 @@ enum UiControl : (GfxMouseIcon cursor, GfxPoint hit_pad)
 	PLAYLIST  { NORMAL,        { 0, 0 } },
 }
 
-enum Icon
+enum Icon : (int size)
 {
-	SHUFFLE,
-	PREV,
-	PLAY,
-	PAUSE,
-	NEXT,
-	REPEAT,
+	SHUFFLE { 28 },
+	PREV    { 28 },
+	PLAY    { 44 },
+	PAUSE   { 44 },
+	NEXT    { 28 },
+	REPEAT  { 28 },
 }
 
 // x is the offset from the center of the row.
-enum TransportButton : (UiControl control, Icon icon, int x, int size, int icon_size, Color color)
+enum TransportButton : (UiControl control, Icon icon, int x, int size, Color color)
 {
-	SHUFFLE { SHUFFLE, SHUFFLE, -115, 36, 28, BUTTON },
-	PREV    { PREV,    PREV,     -55, 36, 28, BUTTON },
-	PLAY    { PLAY,    PLAY,       0, 44, 44, BUTTON_PLAY },
-	NEXT    { NEXT,    NEXT,      55, 36, 28, BUTTON },
-	REPEAT  { REPEAT,  REPEAT,   115, 36, 28, BUTTON },
+	SHUFFLE { SHUFFLE, SHUFFLE, -115, 36, BUTTON },
+	PREV    { PREV,    PREV,     -55, 36, BUTTON },
+	PLAY    { PLAY,    PLAY,       0, 44, BUTTON_PLAY },
+	NEXT    { NEXT,    NEXT,      55, 36, BUTTON },
+	REPEAT  { REPEAT,  REPEAT,   115, 36, BUTTON },
 }
 
 struct UiLayout
@@ -452,24 +452,35 @@ fn void handle_mouse_release()
 
 fn void draw_oscilloscope(UiLayout* layout)
 {
-	GfxSize win_sz = layout.win_sz;
 	IntRect wave = layout.waveform;
-	float center_y = wave.center().y;
+	int center_y = wave.center().y;
 	float amplitude = wave.height * 0.5f;
+	draw_rect({ wave.x, center_y, wave.width, 1 }, WAVE_AXIS);
 
-	Vec2[*] axis = { to_ndc(win_sz, wave.x, center_y), to_ndc(win_sz, wave.max().x, center_y) };
-	draw_lines(axis[..], WAVE_AXIS, GL_LINES);
-
-	Vec2[SCOPE_SIZE] pts;
-	uint start_idx = state.audio.scope_start();
-	foreach (uint i, &pt : pts)
+	Color color = state.audio.is_playing ? ACTIVE : WAVE_IDLE;
+	uint start = state.audio.scope_start();
+	float step = (SCOPE_SIZE - 1) / (float)wave.width;
+	float left = state.audio.scope_sample(start, 0);
+	for (int x = 0; x < wave.width; x++)
 	{
-		float sample = state.audio.scope_buffer[(start_idx + i) % SCOPE_HISTORY];
-		float px = wave.x + (float)i / (SCOPE_SIZE - 1) * wave.width;
-		float py = center_y - math::clamp(sample, -1.0f, 1.0f) * amplitude;
-		*pt = to_ndc(win_sz, px, py);
+		// One column spans all the samples between its edges.
+		float from = x * step;
+		float to = from + step;
+		float right = state.audio.scope_sample(start, to);
+		float low = math::min(left, right);
+		float high = math::max(left, right);
+		for (uint i = (uint)from + 1; i < to; i++)
+		{
+			float sample = state.audio.scope_sample(start, i);
+			low = math::min(low, sample);
+			high = math::max(high, sample);
+		}
+		left = right;
+
+		int top = center_y - (int)math::round(high * amplitude);
+		int bottom = center_y - (int)math::round(low * amplitude);
+		draw_rect({ wave.x + x, top, 1, bottom - top + 1 }, color);
 	}
-	draw_lines(pts[..], state.audio.is_playing ? ACTIVE : WAVE_IDLE, GL_LINE_STRIP);
 }
 
 fn void draw_ui(GfxPoint mouse, UiControl hovered, UiLayout* layout)
@@ -482,40 +493,36 @@ fn void draw_ui(GfxPoint mouse, UiControl hovered, UiLayout* layout)
 	if (layout.has_scrollbar) draw_scrollbar(layout);
 	if (is_reordering()) draw_drag_badge(mouse, layout);
 	if (state.playlist.filter_active) draw_filter_bar(layout);
-	flush_text();
 }
 
-fn void draw_slider(GfxSize win_sz, IntRect track, float frac)
+fn void draw_slider(IntRect track, float frac)
 {
-	draw_rect(win_sz, track, SLIDER);
-	IntRect fill = rect_fill(track, frac);
-	if (fill.width > 0) draw_rect(win_sz, fill, ACCENT);
+	draw_rect(track, SLIDER);
+	draw_rect(rect_fill(track, frac), ACCENT);
 }
 
 fn void draw_header(UiLayout* layout)
 {
 	const int TEXT_GAP = 6;
-	GfxSize win_sz = layout.win_sz;
-	draw_text(win_sz, "C3 AUDIO STATION", ...layout.title.origin, TITLE);
+	draw_text("C3 AUDIO STATION", ...layout.title.origin, TITLE);
 
 	String volume = string::tformat("VOL: %3d%%", (int)(state.audio.volume * 100.0f));
 	IntRect track = layout.volume_track;
-	draw_text(win_sz, volume, track.x - text_width(volume) - TEXT_GAP, track.center().y - GLYPH_H / 2, BODY);
-	draw_slider(win_sz, track, state.audio.volume);
+	draw_text(volume, track.x - text_width(volume) - TEXT_GAP, track.center().y - GLYPH_H / 2, BODY);
+	draw_slider(track, state.audio.volume);
 }
 
 fn void draw_timeline(UiLayout* layout)
 {
-	GfxSize win_sz = layout.win_sz;
 	bool has_progress = state.audio.is_track_loaded && state.audio.track_frames > 0;
-	draw_slider(win_sz, layout.timeline_bar, has_progress ? state.audio.track_cursor / (float)state.audio.track_frames : 0.0f);
+	draw_slider(layout.timeline_bar, has_progress ? state.audio.track_cursor / (float)state.audio.track_frames : 0.0f);
 
 	int current_idx = state.playlist.current_index();
 	if (current_idx < 0) return;
 
 	StatusLine line = status_line(layout, &state.playlist.items[current_idx]);
-	draw_text(win_sz, line.time, line.time_rect.x, line.time_rect.y, TIME);
-	draw_text(win_sz, line.title, line.title_rect.x, line.title_rect.y, HIGHLIGHT, line.title_max_w);
+	draw_text(line.time, line.time_rect.x, line.time_rect.y, TIME);
+	draw_text(line.title, line.title_rect.x, line.title_rect.y, HIGHLIGHT, line.title_max_w);
 }
 
 fn void draw_transport(UiControl hovered, UiLayout* layout)
@@ -526,8 +533,7 @@ fn void draw_transport(UiControl hovered, UiLayout* layout)
 	const int MARK_H = 3;
 	const int MARK_Y = 12;
 
-	GfxSize win_sz = layout.win_sz;
-	draw_rect(win_sz, centered_rect(layout.waveform.center(), BOX_W, BOX_H), TRANSPORT_BOX);
+	draw_rect(centered_rect(layout.waveform.center(), BOX_W, BOX_H), TRANSPORT_BOX);
 
 	foreach (button : TransportButton::values)
 	{
@@ -536,11 +542,11 @@ fn void draw_transport(UiControl hovered, UiLayout* layout)
 		Color color = active ? ACTIVE : hovered == button.control ? WHITE : button.color;
 
 		IntRect rect = button.rect(layout);
-		draw_icon(win_sz, icon, rect, button.icon_size, color);
+		draw_icon(icon, rect.center(), color);
 		if (active)
 		{
 			GfxPoint center = rect.center();
-			draw_rect(win_sz, { center.x - MARK_W / 2, center.y + MARK_Y, MARK_W, MARK_H }, color);
+			draw_rect({ center.x - MARK_W / 2, center.y + MARK_Y, MARK_W, MARK_H }, color);
 		}
 	}
 }
@@ -548,20 +554,19 @@ fn void draw_transport(UiControl hovered, UiLayout* layout)
 fn void draw_playlist_label(UiLayout* layout)
 {
 	const int COUNT_X = 56;
-	GfxSize win_sz = layout.win_sz;
 	GfxPoint pos = layout.playlist_label.origin;
-	draw_text(win_sz, "PLAYLIST", ...pos, LABEL);
+	draw_text("PLAYLIST", ...pos, LABEL);
 
 	String count = state.playlist.filter_active
 		? string::tformat("[%d/%d]", state.playlist.filtered_indices.len(), state.playlist.count())
 		: string::tformat("[%d]", state.playlist.count());
 	pos.x += COUNT_X;
-	draw_text(win_sz, count, ...pos, COUNT);
+	draw_text(count, ...pos, COUNT);
 
 	if (state.playlist.unprobed_count > 0)
 	{
 		pos.x += text_width(count) + LABEL_GAP;
-		draw_text(win_sz, string::tformat("PROBING: %d", state.playlist.unprobed_count), ...pos, HIGHLIGHT);
+		draw_text(string::tformat("PROBING: %d", state.playlist.unprobed_count), ...pos, HIGHLIGHT);
 	}
 }
 
@@ -576,7 +581,7 @@ fn void draw_playlist(UiLayout* layout)
 		const String EMPTY_MSG = "DROP AUDIO FILES OR FOLDERS ANYWHERE TO ADD TO PLAYLIST";
 		int list_y = layout.playlist_area.y;
 		int text_y = (list_y + layout.filter_bar.max().y - GLYPH_H) / 2;
-		draw_text(win_sz, EMPTY_MSG, (win_sz.x - text_width(EMPTY_MSG)) / 2, text_y, HINT);
+		draw_text(EMPTY_MSG, (win_sz.x - text_width(EMPTY_MSG)) / 2, text_y, HINT);
 	}
 
 	int current_idx = state.playlist.current_index();
@@ -585,7 +590,7 @@ fn void draw_playlist(UiLayout* layout)
 	{
 		int real_idx = state.playlist.view_to_real_index(i);
 		if (real_idx < 0) continue;
-		draw_track(win_sz, layout.item_rect(i, state.scroll_row), real_idx, real_idx == current_idx);
+		draw_track(layout.item_rect(i, state.scroll_row), real_idx, real_idx == current_idx);
 	}
 
 	bool is_dropping = state.drop_insert_idx >= 0;
@@ -601,8 +606,8 @@ fn void draw_playlist(UiLayout* layout)
 	if (target_row >= 0 && target_row <= layout.visible_rows)
 	{
 		IntRect line = layout.insertion_line_rect(target_idx, state.scroll_row);
-		draw_rect(win_sz, line, ACCENT);
-		draw_rect(win_sz, centered_rect({ line.x, line.center().y }, MARK_W, MARK_H), HIGHLIGHT);
+		draw_rect(line, ACCENT);
+		draw_rect(centered_rect({ line.x, line.center().y }, MARK_W, MARK_H), HIGHLIGHT);
 	}
 }
 
@@ -624,7 +629,7 @@ fn Color track_color(bool is_current, bool is_selected)
 	}
 }
 
-fn void draw_track(GfxSize win_sz, IntRect r, int idx, bool is_current)
+fn void draw_track(IntRect r, int idx, bool is_current)
 {
 	const int TEXT_Y     = 4;
 	const int NUM_X      = 8;
@@ -633,23 +638,23 @@ fn void draw_track(GfxSize win_sz, IntRect r, int idx, bool is_current)
 	const int NAME_GAP   = 10;
 
 	PlaylistItem* item = &state.playlist.items[idx];
-	draw_rect(win_sz, r, track_color(is_current, item.selected));
+	draw_rect(r, track_color(is_current, item.selected));
 
 	TextStyle style = BODY;
 	if (is_current) style = state.audio.is_playing ? TRACK_PLAYING : TRACK_PAUSED;
 
 	int text_y = r.y + TEXT_Y;
 	int name_w = math::max(0, r.width - (NAME_X + DURATION_W + NAME_GAP));
-	draw_text(win_sz, string::tformat("%d.", idx + 1), r.x + NUM_X, text_y, style);
-	draw_text(win_sz, item.name, r.x + NAME_X, text_y, style, name_w);
-	draw_text(win_sz, item.duration_text(), r.x + r.width - DURATION_W, text_y, DURATION);
+	draw_text(string::tformat("%d.", idx + 1), r.x + NUM_X, text_y, style);
+	draw_text(item.name, r.x + NAME_X, text_y, style, name_w);
+	draw_text(item.duration_text(), r.x + r.width - DURATION_W, text_y, DURATION);
 }
 
 fn void draw_scrollbar(UiLayout* layout)
 {
-	draw_rect(layout.win_sz, layout.scrollbar_track, SCROLLBAR);
+	draw_rect(layout.scrollbar_track, SCROLLBAR);
 	IntRect thumb = layout.scrollbar_thumb(state.scroll_row, state.playlist.view_count());
-	draw_rect(layout.win_sz, thumb, state.drag == SCROLLBAR ? THUMB_DRAGGED : THUMB);
+	draw_rect(thumb, state.drag == SCROLLBAR ? THUMB_DRAGGED : THUMB);
 }
 
 fn void draw_drag_badge(GfxPoint mouse, UiLayout* layout)
@@ -678,191 +683,144 @@ fn void draw_drag_badge(GfxPoint mouse, UiLayout* layout)
 		math::clamp(mouse.y - CURSOR_GAP, 0, win_sz.y - SIZE.y - WINDOW_GAP),
 		...SIZE
 	};
-	draw_rect(win_sz, badge + SHADOW, BADGE_SHADOW);
-	draw_rect(win_sz, badge, BADGE);
-	draw_text(win_sz, label, ...(badge.origin + TEXT_POS), BADGE);
+	draw_rect(badge + SHADOW, BADGE_SHADOW);
+	draw_rect(badge, BADGE);
+	draw_text(label, ...(badge.origin + TEXT_POS), BADGE);
 }
 
 fn void draw_filter_bar(UiLayout* layout)
 {
 	const int MARK_W = 3;
 	const GfxPoint TEXT_POS = { 8, 3 };
-	GfxSize win_sz = layout.win_sz;
 	IntRect bar = layout.filter_bar;
-	draw_rect(win_sz, bar, FILTER_BAR);
-	draw_rect(win_sz, { bar.x, bar.y, MARK_W, bar.height }, ACCENT);
+	draw_rect(bar, FILTER_BAR);
+	draw_rect({ bar.x, bar.y, MARK_W, bar.height }, ACCENT);
 
 	String label = string::tformat("SEARCH: %s_", state.playlist.filter_text);
 	GfxPoint pos = bar.origin + TEXT_POS;
-	draw_text(win_sz, label, ...pos, HIGHLIGHT);
+	draw_text(label, ...pos, HIGHLIGHT);
 
 	if (state.playlist.view_count() == 0)
 	{
 		pos.x += text_width(label) + LABEL_GAP;
-		draw_text(win_sz, "(NO MATCHES)", ...pos, ERROR);
+		draw_text("(NO MATCHES)", ...pos, ERROR);
 	}
 }
 
-const int ICON_CELL    = 64;
-const int ICON_SLOTS   = 8;
-const int ICON_ATLAS_W = ICON_SLOTS * ICON_CELL;
-const float ICON_UV_W = 1.0f / ICON_SLOTS;
+const int ICON_CELL = 64;
 
-fn float dist_pt_to_segment(float px, float py, float x0, float y0, float x1, float y1)
+fn float dist_to_segment(Vec2 p, Vec2 a, Vec2 b)
 {
-	float dx = x1 - x0;
-	float dy = y1 - y0;
-	float l2 = dx * dx + dy * dy;
-	if (l2 <= 0.0001f) return math::hypot(px - x0, py - y0);
-	float t = math::clamp(((px - x0) * dx + (py - y0) * dy) / l2, 0.0f, 1.0f);
-	return math::hypot(px - (x0 + t * dx), py - (y0 + t * dy));
+	Vec2 ab = b - a;
+	float t = math::clamp((p - a).dot(ab) / ab.length_sq(), 0.0f, 1.0f);
+	return p.distance(a + ab * t);
 }
 
-fn float dist_pt_to_triangle(float px, float py, float x0, float y0, float x1, float y1, float x2, float y2)
+fn float dist_to_triangle(Vec2 p, Vec2 a, Vec2 b, Vec2 c)
 {
-	float d0 = (px - x0) * (y1 - y0) - (py - y0) * (x1 - x0);
-	float d1 = (px - x1) * (y2 - y1) - (py - y1) * (x2 - x1);
-	float d2 = (px - x2) * (y0 - y2) - (py - y2) * (x0 - x2);
-	bool has_neg = (d0 < 0.0f) || (d1 < 0.0f) || (d2 < 0.0f);
-	bool has_pos = (d0 > 0.0f) || (d1 > 0.0f) || (d2 > 0.0f);
-	if (!(has_neg && has_pos)) return 0.0f;
-
-	float e0 = dist_pt_to_segment(px, py, x0, y0, x1, y1);
-	float e1 = dist_pt_to_segment(px, py, x1, y1, x2, y2);
-	float e2 = dist_pt_to_segment(px, py, x2, y2, x0, y0);
-	return math::min(e0, e1, e2);
+	Vec3 sides = { (p - a).cross(b - a), (p - b).cross(c - b), (p - c).cross(a - c) };
+	if (sides.min() >= 0.0f || sides.max() <= 0.0f) return 0.0f;
+	return math::min(dist_to_segment(p, a, b), dist_to_segment(p, b, c), dist_to_segment(p, c, a));
 }
 
-fn float dist_to_arc(float px, float py, float cx, float cy, float r, float a_min, float a_max)
+fn float dist_to_arc(Vec2 p, Vec2 center, float r, float a_min, float a_max)
 {
-	float dx = px - cx;
-	float dy = py - cy;
-	float angle = math::atan2(dy, dx);
-	if (angle >= a_min && angle <= a_max)
-	{
-		return math::abs(math::hypot(dx, dy) - r);
-	}
-	float p0x = cx + r * math::cos(a_min);
-	float p0y = cy + r * math::sin(a_min);
-	float p1x = cx + r * math::cos(a_max);
-	float p1y = cy + r * math::sin(a_max);
-	return math::min(math::hypot(px - p0x, py - p0y), math::hypot(px - p1x, py - p1y));
+	Vec2 d = p - center;
+	float angle = math::atan2(d.y, d.x);
+	if (angle >= a_min && angle <= a_max) return math::abs(d.length() - r);
+	Vec2 start = { math::cos(a_min), math::sin(a_min) };
+	Vec2 end = { math::cos(a_max), math::sin(a_max) };
+	return math::min(d.distance(start * r), d.distance(end * r));
 }
 
 // Antialiased coverage of a shape reaching `extent` from the line or point at distance `dist`.
 fn float coverage(float dist, float extent = 0.0f) => math::clamp(0.5f + (extent - dist), 0.0f, 1.0f);
 
 // Coverage of an icon at a point of its ICON_CELL square.
-fn float icon_alpha(Icon icon, float fx, float fy)
+fn float icon_alpha(Icon icon, Vec2 p)
 {
+	const Vec2 CENTER = { 32, 32 };
+	const float DISC_R = 30.0f;
+	const float STROKE = 2.5f;
 	switch (icon)
 	{
 		case SHUFFLE:
-			float d1  = dist_pt_to_segment(fx, fy, 14.0f, 46.0f, 24.0f, 46.0f);
-			float d2  = dist_pt_to_segment(fx, fy, 24.0f, 46.0f, 38.0f, 18.0f);
-			float d3  = dist_pt_to_segment(fx, fy, 38.0f, 18.0f, 46.0f, 18.0f);
+			return coverage(math::min(
+				dist_to_segment(p, { 14, 46 }, { 24, 46 }),
+				dist_to_segment(p, { 24, 46 }, { 38, 18 }),
+				dist_to_segment(p, { 38, 18 }, { 46, 18 }),
 
-			float d4  = dist_pt_to_segment(fx, fy, 14.0f, 18.0f, 24.0f, 18.0f);
-			float d5a = dist_pt_to_segment(fx, fy, 24.0f, 18.0f, 27.0f, 24.0f);
-			float d5b = dist_pt_to_segment(fx, fy, 35.0f, 40.0f, 38.0f, 46.0f);
-			float d6  = dist_pt_to_segment(fx, fy, 38.0f, 46.0f, 46.0f, 46.0f);
+				dist_to_segment(p, { 14, 18 }, { 24, 18 }),
+				dist_to_segment(p, { 24, 18 }, { 27, 24 }),
+				dist_to_segment(p, { 35, 40 }, { 38, 46 }),
+				dist_to_segment(p, { 38, 46 }, { 46, 46 }),
 
-			float a1  = dist_pt_to_segment(fx, fy, 41.0f, 11.0f, 48.0f, 18.0f);
-			float a2  = dist_pt_to_segment(fx, fy, 41.0f, 25.0f, 48.0f, 18.0f);
-			float a3  = dist_pt_to_segment(fx, fy, 41.0f, 39.0f, 48.0f, 46.0f);
-			float a4  = dist_pt_to_segment(fx, fy, 41.0f, 53.0f, 48.0f, 46.0f);
-
-			float md = math::min(d1, d2, d3, d4, d5a, d5b, d6);
-			float ma = math::min(a1, a2, a3, a4);
-			return coverage(math::min(md, ma), 2.5f);
+				dist_to_segment(p, { 41, 11 }, { 48, 18 }),
+				dist_to_segment(p, { 41, 25 }, { 48, 18 }),
+				dist_to_segment(p, { 41, 39 }, { 48, 46 }),
+				dist_to_segment(p, { 41, 53 }, { 48, 46 })), STROKE);
 
 		case PREV:
-			if (fx >= 14.0f && fx <= 20.0f && fy >= 16.0f && fy <= 48.0f) return 1.0f;
-			float tri = dist_pt_to_triangle(fx, fy, 48.0f, 16.0f, 22.0f, 32.0f, 48.0f, 48.0f);
-			return coverage(tri);
+			if (((Rect){ 14, 16, 6, 32 }).contains_point_inclusive(p)) return 1.0f;
+			return coverage(dist_to_triangle(p, { 48, 16 }, { 22, 32 }, { 48, 48 }));
 
 		case PLAY:
-			float a_circ = coverage(math::hypot(fx - 32.0f, fy - 32.0f), 30.0f);
-			float tri_in = dist_pt_to_triangle(fx, fy, 26.0f, 20.0f, 44.0f, 32.0f, 26.0f, 44.0f);
-			return a_circ * math::min(tri_in, 1.0f);
+			float triangle = dist_to_triangle(p, { 26, 20 }, { 44, 32 }, { 26, 44 });
+			return coverage(p.distance(CENTER), DISC_R) * math::min(triangle, 1.0f);
 
 		case PAUSE:
-			float a_circ = coverage(math::hypot(fx - 32.0f, fy - 32.0f), 30.0f);
-			bool in_bar1 = (fx >= 23.0f && fx <= 29.0f && fy >= 21.0f && fy <= 43.0f);
-			bool in_bar2 = (fx >= 35.0f && fx <= 41.0f && fy >= 21.0f && fy <= 43.0f);
-			return in_bar1 || in_bar2 ? 0.0f : a_circ;
+			if (((Rect){ 23, 21, 6, 22 }).contains_point_inclusive(p)) return 0.0f;
+			if (((Rect){ 35, 21, 6, 22 }).contains_point_inclusive(p)) return 0.0f;
+			return coverage(p.distance(CENTER), DISC_R);
 
 		case NEXT:
-			if (fx >= 44.0f && fx <= 50.0f && fy >= 16.0f && fy <= 48.0f) return 1.0f;
-			float tri = dist_pt_to_triangle(fx, fy, 16.0f, 16.0f, 42.0f, 32.0f, 16.0f, 48.0f);
-			return coverage(tri);
+			if (((Rect){ 44, 16, 6, 32 }).contains_point_inclusive(p)) return 1.0f;
+			return coverage(dist_to_triangle(p, { 16, 16 }, { 42, 32 }, { 16, 48 }));
 
 		case REPEAT:
-			float top_d = dist_pt_to_segment(fx, fy, 22.0f, 19.0f, 44.0f, 19.0f);
-			float rgt_d = dist_pt_to_segment(fx, fy, 48.0f, 23.0f, 48.0f, 41.0f);
-			float bot_d = dist_pt_to_segment(fx, fy, 44.0f, 45.0f, 26.0f, 45.0f);
-			float lft_d = dist_pt_to_segment(fx, fy, 16.0f, 23.0f, 16.0f, 41.0f);
+			const float CORNER_R = 4.0f;
+			float track = math::min(
+				dist_to_segment(p, { 22, 19 }, { 44, 19 }),
+				dist_to_segment(p, { 48, 23 }, { 48, 41 }),
+				dist_to_segment(p, { 44, 45 }, { 26, 45 }),
+				dist_to_segment(p, { 16, 23 }, { 16, 41 }));
+			Vec2 corner = ((Rect){ 20, 23, 24, 18 }).clamp_point(p);
+			if (corner.x != p.x && corner.y != p.y) track = math::abs(p.distance(corner) - CORNER_R);
 
-			float c_tr = math::abs(math::hypot(fx - 44.0f, fy - 23.0f) - 4.0f);
-			float c_tl = math::abs(math::hypot(fx - 20.0f, fy - 23.0f) - 4.0f);
-			float c_bl = math::abs(math::hypot(fx - 20.0f, fy - 41.0f) - 4.0f);
-			float c_br = math::abs(math::hypot(fx - 44.0f, fy - 41.0f) - 4.0f);
-
-			float min_track = math::min(top_d, rgt_d, bot_d, lft_d);
-			if (fx >= 44.0f && fy <= 23.0f) min_track = c_tr;
-			if (fx <= 20.0f && fy <= 23.0f) min_track = c_tl;
-			if (fx <= 20.0f && fy >= 41.0f) min_track = c_bl;
-			if (fx >= 44.0f && fy >= 41.0f) min_track = c_br;
-
-			float ra1 = dist_pt_to_segment(fx, fy, 38.0f, 39.0f, 26.0f, 45.0f);
-			float ra2 = dist_pt_to_segment(fx, fy, 38.0f, 51.0f, 26.0f, 45.0f);
-			float min_arr = math::min(ra1, ra2);
-
-			return coverage(math::min(min_track, min_arr), 2.5f);
+			return coverage(math::min(track,
+				dist_to_segment(p, { 38, 39 }, { 26, 45 }),
+				dist_to_segment(p, { 38, 51 }, { 26, 45 })), STROKE);
 	}
 }
 
 fn void init_icons()
 {
-	char[] buf = mem::new_array(char, ICON_ATLAS_W * ICON_CELL * RGBA_BYTES);
-	defer free(buf);
-
+	const int SAMPLES = 4; // Per axis of a pixel
 	foreach (icon : Icon::values)
 	{
-		for (int y = 0; y < ICON_CELL; y++)
+		char[] mask = mem::new_array(char, (sz)icon.size * icon.size);
+		float step = (float)ICON_CELL / icon.size / SAMPLES;
+		foreach (int i, &alpha : mask)
 		{
-			for (int x = 0; x < ICON_CELL; x++)
+			float sum = 0.0f;
+			for (int s = 0; s < SAMPLES * SAMPLES; s++)
 			{
-				int p = (y * ICON_ATLAS_W + icon.ordinal * ICON_CELL + x) * RGBA_BYTES;
-				buf[p:3] = 255;
-				buf[p + 3] = (char)(icon_alpha(icon, x + 0.5f, y + 0.5f) * 255.0f);
+				int x = i % icon.size * SAMPLES + s % SAMPLES;
+				int y = i / icon.size * SAMPLES + s / SAMPLES;
+				sum += icon_alpha(icon, ((Vec2){ x, y } + 0.5f) * step);
 			}
+			*alpha = (char)(sum / (SAMPLES * SAMPLES) * 255.0f + 0.5f);
 		}
+		state.renderer.icons[icon] = mask;
 	}
-
-	state.renderer.icon_tex = create_texture(buf, ICON_ATLAS_W, ICON_CELL, GL_LINEAR);
 }
 
-fn void draw_icon(GfxSize win_sz, Icon icon, IntRect r, float size, Color color)
+fn void draw_icon(Icon icon, GfxPoint center, Color color)
 {
-	GfxPoint center = r.center();
-	float half_sz = size * 0.5f;
-	Vec2 p0 = to_ndc(win_sz, center.x - half_sz, center.y - half_sz);
-	Vec2 p1 = to_ndc(win_sz, center.x + half_sz, center.y + half_sz);
-
-	float u0 = icon.ordinal * ICON_UV_W;
-	float u1 = u0 + ICON_UV_W;
-
-	char[4] col = pack_color(color.rgba);
-
-	TextVertex[*] quad = {
-		{ p0,             { u0, 0 }, col },
-		{ { p0.x, p1.y }, { u0, 1 }, col },
-		{ { p1.x, p0.y }, { u1, 0 }, col },
-		{ { p1.x, p0.y }, { u1, 0 }, col },
-		{ { p0.x, p1.y }, { u0, 1 }, col },
-		{ p1,             { u1, 1 }, col }
-	};
-
-	draw_textured(state.renderer.icon_tex, &quad);
+	state.renderer.cmds.push({
+		.kind = ICON,
+		.rect = centered_rect(center, icon.size, icon.size),
+		.color = to_pixel(color.rgba),
+		.icon = icon
+	});
 }

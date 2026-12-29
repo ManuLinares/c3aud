@@ -650,6 +650,17 @@ fn uint AudioEngine.scope_start(&self)
 	return self.scope_write_idx - pending - SCOPE_SIZE;
 }
 
+<*
+ @param pos : "Offset from start; fractions blend two samples"
+*>
+fn float AudioEngine.scope_sample(&self, uint start, float pos)
+{
+	uint i = (uint)pos;
+	float a = self.scope_buffer[(start + i) % SCOPE_HISTORY];
+	float b = self.scope_buffer[(start + i + 1) % SCOPE_HISTORY];
+	return math::clamp(math::lerp(a, b, pos - i), -1.0f, 1.0f);
+}
+
 fn void audio_callback(MaDevice* p_device, void* p_output, void* p_input @unused, uint frame_count)
 {
 	AudioEngine* audio = p_device.p_user_data;

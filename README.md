@@ -40,7 +40,7 @@ c3c build <target> -O5 -g0
                                                                       v (Hardware Audio Thread)
                                                           [miniaudio: ma_device]
                                                             |-- Platform Output (ALSA, Pulse, Pipewire, WASAPI, CoreAudio)
-                                                            +-- Oscilloscope Buffer ---> OpenGL Renderer (Main Thread)
+                                                            +-- Oscilloscope Buffer ---> Software Renderer (Main Thread)
 ```
 
 ### Components

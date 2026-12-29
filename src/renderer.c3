@@ -1,156 +1,176 @@
 module c3aud;
-import std;
+import std, std::hash::a5hash;
+
+// Draw calls are recorded, then only the strips whose commands changed since the last frame are painted.
+
+const int STRIP_H = 32;
+
+alias Pixel = char[<4>];
+
+enum DrawKind
+{
+	RECT,
+	TEXT,
+	ICON,
+}
+
+// Hashed as raw bytes: must not have padding.
+struct DrawOp
+{
+	IntRect rect;
+	Pixel color; // The alpha is the opacity.
+	DrawKind kind;
+	union
+	{
+		int scale;
+		Icon icon;
+	}
+	int max_w;
+}
+
+struct DrawCmd
+{
+	inline DrawOp op;
+	char[] glyphs;
+}
 
 struct Renderer
 {
-	uint flat_shader;
-	int loc_flat_col;
-	uint dyn_vao;
-	uint dyn_vbo;
-
-	uint font_tex;
-	uint icon_tex;
-	uint text_shader;
-	uint text_vao;
-	uint text_vbo;
-	List{TextVertex} text_verts;
+	GfxSurface surface;
+	ulong[] strip_hashes;
+	List{DrawCmd} cmds;
+	ulong[256] font;
+	char[][Icon::len] icons;
 }
 
 fn void Renderer.init(&self)
 {
-	self.flat_shader = create_shader_prog(FLAT_VS, FLAT_FS);
-	self.loc_flat_col = gl_get_uniform_location(self.flat_shader, "color");
-
-	gl_gen_vertex_arrays(1, &self.dyn_vao);
-	gl_gen_buffers(1, &self.dyn_vbo);
-	gl_bind_vertex_array(self.dyn_vao);
-	gl_bind_buffer(GL_ARRAY_BUFFER, self.dyn_vbo);
-	gl_enable_vertex_attrib_array(0);
-	gl_vertex_attrib_pointer(0, 2, GL_FLOAT, GL_FALSE, (2 * float::size), null);
-	gl_bind_vertex_array(0);
-
+	self.cmds.init(mem, 1024);
 	init_font();
 	init_icons();
 }
 
 fn void Renderer.destroy(&self)
 {
-	self.text_verts.free();
-	gl_delete_program(self.flat_shader);
-	gl_delete_program(self.text_shader);
-	gl_delete_textures(1, &self.font_tex);
-	gl_delete_textures(1, &self.icon_tex);
-	gl_delete_vertex_arrays(1, &self.dyn_vao);
-	gl_delete_buffers(1, &self.dyn_vbo);
-	gl_delete_vertex_arrays(1, &self.text_vao);
-	gl_delete_buffers(1, &self.text_vbo);
+	free(self.surface.data);
+	self.surface.release();
+	free(self.strip_hashes);
+	self.cmds.free();
+	foreach (mask : self.icons) free(mask);
 }
 
-const int RGBA_BYTES = 4;
-
-const String SHADER_PREFIX @feat(EMSCRIPTEN | WASM)   = "#version 300 es\nprecision highp float;\n";
-const String SHADER_PREFIX @feat(!EMSCRIPTEN & !WASM) = "#version 330 core\n";
-
-const ZString FLAT_VS = SHADER_PREFIX
-	+++ `layout(location = 0) in vec2 vertexPosition;
-void main() {
-    gl_Position = vec4(vertexPosition, 0.0, 1.0);
-}
-`;
-
-const ZString FLAT_FS = SHADER_PREFIX
-	+++ `uniform vec4 color;
-out vec4 finalColor;
-void main() {
-    finalColor = color;
-}
-`;
-
-const ZString TEXT_VS = SHADER_PREFIX
-	+++ `layout(location = 0) in vec2 vertexPosition;
-layout(location = 1) in vec2 vertexTexCoord;
-layout(location = 2) in vec4 vertexColor;
-out vec2 fragTexCoord;
-out vec4 fragColor;
-void main() {
-    fragTexCoord = vertexTexCoord;
-    fragColor = vertexColor;
-    gl_Position = vec4(vertexPosition, 0.0, 1.0);
-}
-`;
-
-const ZString TEXT_FS = SHADER_PREFIX
-	+++ `in vec2 fragTexCoord;
-in vec4 fragColor;
-uniform sampler2D fontTex;
-out vec4 finalColor;
-void main() {
-    float a = texture(fontTex, fragTexCoord).a;
-    if (a < 0.1) discard;
-    finalColor = vec4(fragColor.rgb, fragColor.a * a);
-}
-`;
-
-fn uint compile_shader(GLenum type, ZString source)
+fn void? Renderer.resize(&self, GfxWindow* win, GfxSize size)
 {
-	uint shader = gl_create_shader(type);
-	gl_shader_source(shader, 1, &source, null);
-	gl_compile_shader(shader);
-	return shader;
+	if (size == self.surface.size) return;
+	free(self.surface.data);
+	self.surface.release();
+	free(self.strip_hashes);
+	self.strip_hashes = mem::new_array(ulong, ((sz)size.y + STRIP_H - 1) / STRIP_H);
+	Pixel[] pixels = mem::new_array(Pixel, (sz)size.x * size.y);
+	defer catch
+	{
+		self.surface.release();
+		free(pixels);
+	}
+	self.surface.init(pixels.ptr, ...size, gfx::native_format(), win)!;
 }
 
-fn uint create_shader_prog(ZString vs_src, ZString fs_src)
+<*
+ Paint what changed and send it to the window.
+
+ @param exposed : "Area the window lost, sent even if it did not change"
+*>
+fn void Renderer.present(&self, GfxWindow* win, GfxRect exposed) => @pool()
 {
-	uint vs = compile_shader(GL_VERTEX_SHADER, vs_src);
-	uint fs = compile_shader(GL_FRAGMENT_SHADER, fs_src);
+	GfxRect bounds = { .size = self.surface.size };
+	ulong[] hashes = mem::temp_array(ulong, self.strip_hashes.len);
+	hashes[..] = 1; // Differs from the 0 of a strip never painted.
+	foreach (&cmd : self.cmds)
+	{
+		IntRect? visible = cmd.rect.intersection(bounds);
+		if (catch visible) continue;
+		foreach (&hash : hashes[visible.y / STRIP_H..(visible.max().y - 1) / STRIP_H]) *hash = cmd.hash(*hash);
+	}
 
-	uint prog = gl_create_program();
-	gl_attach_shader(prog, vs);
-	gl_attach_shader(prog, fs);
-	gl_link_program(prog);
-
-	gl_delete_shader(vs);
-	gl_delete_shader(fs);
-	return prog;
+	GfxRect damage = exposed;
+	foreach (int i, hash : hashes)
+	{
+		if (hash == self.strip_hashes[i]) continue;
+		self.strip_hashes[i] = hash;
+		GfxRect strip = bounds.intersection({ 0, i * STRIP_H, bounds.width, STRIP_H })!!;
+		self.paint(strip);
+		damage = damage.is_empty() ? strip : damage.merge(strip);
+	}
+	self.cmds.clear();
+	if (!damage.is_empty()) win.blit_surface_rect(&self.surface, damage);
 }
 
-fn uint create_texture(char[] rgba, int width, int height, int filter)
+fn void Renderer.paint(&self, IntRect clip)
 {
-	uint texture;
-	gl_gen_textures(1, &texture);
-	gl_bind_texture(GL_TEXTURE_2D, texture);
-	gl_tex_image_2d(GL_TEXTURE_2D, 0, GL_RGBA, width, height, 0, GL_RGBA, GL_UNSIGNED_BYTE, rgba.ptr);
-	gl_tex_parameter_i(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, filter);
-	gl_tex_parameter_i(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, filter);
-	return texture;
+	Pixel background = to_pixel(Color.BACKGROUND.rgba);
+	foreach (row : self.view(clip)) row[..] = background;
+
+	foreach (&cmd : self.cmds)
+	{
+		IntRect? visible = cmd.rect.intersection(clip);
+		if (catch visible) continue;
+
+		Pixel color = cmd.color;
+		int opacity = color.a;
+		color.a = background.a;
+		if (cmd.kind == RECT && opacity == 255)
+		{
+			foreach (row : self.view(visible)) row[..] = color;
+			continue;
+		}
+		GfxPoint offset = visible.origin - cmd.rect.origin;
+		foreach (int y, row : self.view(visible))
+		{
+			foreach (int x, &px : row)
+			{
+				int alpha = opacity * self.coverage(cmd, offset.x + x, offset.y + y) / 255;
+				if (alpha > 0) *px = blend(*px, color, alpha);
+			}
+		}
+	}
 }
 
-fn Vec2 to_ndc(GfxSize win_sz, float x, float y) => { x / win_sz.x * 2.0f - 1.0f, 1.0f - y / win_sz.y * 2.0f };
+fn Slice2d{Pixel} Renderer.view(&self, IntRect r) => { self.surface.data, self.surface.size.x, r.y, r.height, r.x, r.width };
 
-fn void draw_rect(GfxSize win_sz, IntRect r, Color color)
+<*
+ How much of a pixel the command covers, from 0 to 255.
+
+ @param [&in] cmd
+ @param x : "Relative to the rect of the command, as is y"
+*>
+fn int Renderer.coverage(&self, DrawCmd* cmd, int x, int y)
 {
-	Vec2 p0 = to_ndc(win_sz, ...r.min());
-	Vec2 p1 = to_ndc(win_sz, ...r.max());
-
-	Vec2[*] quad = {
-		p0, { p0.x, p1.y }, { p1.x, p0.y },
-		{ p1.x, p0.y }, { p0.x, p1.y }, p1
-	};
-	draw_lines(quad[..], color, GL_TRIANGLES);
+	const int FADE_W = 40;
+	switch (cmd.kind)
+	{
+		case RECT:
+			return 255;
+		case ICON:
+			return self.icons[cmd.icon][y * cmd.rect.width + x];
+		case TEXT:
+			int col = x / cmd.scale;
+			ulong glyph = self.font[cmd.glyphs[col / GLYPH_ADVANCE]];
+			if (!glyph_pixel(glyph, col % GLYPH_ADVANCE, y / cmd.scale)) return 0;
+			return cmd.max_w > 0 ? math::min(cmd.max_w - x, FADE_W) * 255 / FADE_W : 255;
+	}
 }
 
-fn void draw_lines(Vec2[] pts, Color color, GLenum mode)
+fn ulong DrawCmd.hash(&self, ulong seed) => a5hash::hash(self.glyphs, a5hash::hash(@as_char_view(self.op), seed));
+
+fn Pixel blend(Pixel dst, Pixel src, int alpha) => (Pixel)(((int[<4>])src * alpha + (int[<4>])dst * (255 - alpha) + 127) / 255);
+
+fn Pixel to_pixel(Vec4 rgba)
 {
-	gl_enable(GL_BLEND);
-	gl_blend_func(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+	Pixel p = (Pixel)(rgba * 255.0f + 0.5f);
+	return gfx::native_format() == BGRA8 ? p.bgra : p;
+}
 
-	gl_use_program(state.renderer.flat_shader);
-	Vec4 rgba = color.rgba;
-	gl_uniform_4fv(state.renderer.loc_flat_col, 1, &rgba);
-
-	gl_bind_vertex_array(state.renderer.dyn_vao);
-	gl_bind_buffer(GL_ARRAY_BUFFER, state.renderer.dyn_vbo);
-	gl_buffer_data(GL_ARRAY_BUFFER, (pts.len * Vec2::size), pts.ptr, GL_DYNAMIC_DRAW);
-	gl_draw_arrays(mode, 0, pts.len);
-	gl_bind_vertex_array(0);
+fn void draw_rect(IntRect r, Color color)
+{
+	state.renderer.cmds.push({ .kind = RECT, .rect = r, .color = to_pixel(color.rgba) });
 }

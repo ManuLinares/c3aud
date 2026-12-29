@@ -55,28 +55,32 @@ extern fn int emscripten_set_interval(
 	void* user_data
 ) @cname("emscripten_set_interval") @feat(EMSCRIPTEN | WASM);
 
-fn void on_repaint(GfxWindow* w, GfxRect rect @unused) => @pool()
+fn void on_repaint(GfxWindow* w @unused, GfxRect rect) => draw_frame(rect);
+
+<*
+ @param exposed : "Area to send to the window even if it did not change"
+*>
+fn void draw_frame(GfxRect exposed = {}) => @pool()
 {
 	// Modal resizes block the main loop but still repaint.
 	handle_track_end();
 
-	GfxSize win_sz = w.fetch_size();
-	GfxSize px_sz  = w.get_size_in_pixels();
-	gl_viewport(0, 0, px_sz.x, px_sz.y);
-
-	gl_clear_color(...Color.BACKGROUND.rgba);
-	gl_color_mask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
-	gl_clear(GL_COLOR_BUFFER_BIT);
-	gl_color_mask(GL_TRUE, GL_TRUE, GL_TRUE, GL_FALSE);
+	GfxSize win_sz = state.win.fetch_size();
+	if (win_sz.x <= 0 || win_sz.y <= 0) return;
+	if (catch err = state.renderer.resize(state.win, win_sz))
+	{
+		log::error("Can't draw at %s: %s", win_sz, err, category: log::CATEGORY_VIDEO);
+		return;
+	}
 
 	UiLayout layout = compute_layout(win_sz);
 	draw_oscilloscope(&layout);
-	GfxPoint mouse = w.get_mouse();
+	GfxPoint mouse = state.win.get_mouse();
 	UiControl hovered = control_at(mouse, &layout);
 	draw_ui(mouse, hovered, &layout);
 	update_cursor(hovered);
 
-	w.swap_opengl_buffers();
+	state.renderer.present(state.win, exposed);
 }
 
 fn bool is_shift_down() => gfx::is_key_down(SHIFT_L) || gfx::is_key_down(SHIFT_R);
@@ -97,11 +101,6 @@ fn void dispatch_event(GfxEvent* e)
 
 	switch (e.type)
 	{
-		case WINDOW_RESIZED:
-		case SCALE_UPDATED:
-			GfxSize px_sz = state.win.get_size_in_pixels();
-			gl_viewport(0, 0, px_sz.x, px_sz.y);
-
 		case KEY_PRESSED:
 			handle_key(e, &layout);
 
@@ -255,7 +254,7 @@ fn void main(String[] args) @winmain
 		emscripten_set_interval(&pump_audio, AUDIO_PUMP_INTERVAL_MS, null);
 		emscripten_set_main_loop(&step_web, 0, 1);
 	$else
-		on_repaint(state.win, state.win.bounds);
+		draw_frame();
 
 		while (!state.win.should_close()) run_frame();
 		cleanup_app();
@@ -303,7 +302,7 @@ fn void run_frame() @feat(!EMSCRIPTEN & !WASM) => @pool()
 	bool visible = !state.win.is_minimized() && !state.win.is_hidden() && state.win.width > 0 && state.win.height > 0;
 	bool needs_background_work = state.playlist.unprobed_count > 0;
 
-	if (needs_repaint && visible) on_repaint(state.win, state.win.bounds);
+	if (needs_repaint && visible) draw_frame();
 
 	switch
 	{
@@ -312,12 +311,12 @@ fn void run_frame() @feat(!EMSCRIPTEN & !WASM) => @pool()
 
 			dispatch_pending_events();
 
-			on_repaint(state.win, state.win.bounds);
+			draw_frame();
 
 			if (time::now() < deadline)
 			{
 				probe_tracks(deadline);
-				if (needs_background_work && state.playlist.unprobed_count == 0) on_repaint(state.win, state.win.bounds);
+				if (needs_background_work && state.playlist.unprobed_count == 0) draw_frame();
 			}
 
 			Duration remaining = deadline - time::now();
@@ -346,7 +345,7 @@ fn void run_frame() @feat(!EMSCRIPTEN & !WASM) => @pool()
 				dispatch_pending_events();
 				if (!state.win.is_minimized() && !state.win.is_hidden())
 				{
-					on_repaint(state.win, state.win.bounds);
+					draw_frame();
 				}
 			}
 	}
@@ -368,7 +367,7 @@ fn void step_web() => @pool()
 	probe_tracks(time::now() + time::MS * 8);
 	UiLayout layout = compute_layout(state.win.get_size());
 	handle_drag(state.win.get_mouse(), &layout);
-	on_repaint(state.win, state.win.bounds);
+	draw_frame();
 }
 
 fn GfxRect get_active_workarea()
@@ -452,28 +451,19 @@ fn void? init_app()
 	state.playlist.init();
 	state.drop_insert_idx = -1;
 
-	GfxInitOption opts = { .init_opengl, .enable_x11_resize_sync };
-	gfx::init(WINDOW_TITLE, opts)!;
+	gfx::init(WINDOW_TITLE)!;
 
 	GfxRect wa = get_active_workarea();
 
-	GfxWindowFlags wflags = { .focus, .open_gl, .allow_dnd, .transparent };
+	GfxWindowFlags wflags = { .focus, .allow_dnd, .transparent };
 	$if $feat(EMSCRIPTEN | WASM):
 		wflags.maximize = true;
 	$endif
 	state.win = gfx::create_window(WINDOW_TITLE, wa.x, wa.y, WINDOW_WIDTH, wa.height, wflags)!;
 	state.win.set_min_size({ WINDOW_MIN_WIDTH, WINDOW_MIN_HEIGHT });
-	// Vsync blocks while the window is occluded.
-	state.win.set_opengl_swap_interval(0);
+	state.renderer.init();
 	state.win.set_repaint_callback(&on_repaint);
 	init_app_icon();
-
-	load_gl();
-
-	GfxSize initial_px = state.win.get_size_in_pixels();
-	gl_viewport(0, 0, initial_px.x, initial_px.y);
-
-	state.renderer.init();
 
 	MaDeviceConfig config = ma::device_config_init(MA_DEVICE_TYPE_PLAYBACK);
 	config.playback.format   = MA_FORMAT_F32;
@@ -520,9 +510,9 @@ fn void init_app_icon()
 				float bg_alpha = coverage(math::hypot(fx - 32.0f, fy - 32.0f), 30.0f);
 				if (bg_alpha <= 0.0f) continue;
 
-				float d1 = dist_to_arc(fx, fy, 32.0f, 75.0f, 52.0f, -1.92f, -1.22f);
-				float d2 = dist_to_arc(fx, fy, 32.0f, 75.0f, 43.0f, -1.86f, -1.28f);
-				float d3 = dist_to_arc(fx, fy, 32.0f, 75.0f, 34.0f, -1.79f, -1.35f);
+				float d1 = dist_to_arc({ fx, fy }, { 32, 75 }, 52.0f, -1.92f, -1.22f);
+				float d2 = dist_to_arc({ fx, fy }, { 32, 75 }, 43.0f, -1.86f, -1.28f);
+				float d3 = dist_to_arc({ fx, fy }, { 32, 75 }, 34.0f, -1.79f, -1.35f);
 
 				float a1 = coverage(d1, 2.4f);
 				float a2 = coverage(d2, 2.4f);
